@@ -38,7 +38,7 @@ context: |
     (gosuslugi/mos.ru/ozon → DIRECT), Services/*.lst; Loyalsoldier geosite/geoip
     (category-ru, geoip:ru, sha256). Валидация + xray -test перед рестартом;
     при сбое загрузки — старые списки.
-  - Провижининг выходов (provision-exit.py, с рабочей машины по SSH): напрямую
+  - Провижининг выходов (подкоманда vpn-chain provision, с рабочей машины по SSH): напрямую
     3x-ui API (Bearer XUI_TOKEN из /etc/shvpn/env.sh + браузерный UA). На выходе
     создаются ВЫДЕЛЕННЫЕ chain-инбаунды (свои ключи/SNI/path, remark vpn-chain-*):
     chain-reality (tcpSettings.acceptProxyProtocol=true), chain-xhttp
@@ -60,11 +60,18 @@ context: |
     force персистентный (state → рендер → рестарт).
 
   ## Стек
-  python3 (stdlib, без зависимостей) — ядро/CLI/provision/recover; bash —
-  установщик; Xray-core v26.11.9 (пин: версия должна совпадать с выходом, XHTTP
+  **Rust** (edition 2021) — единый статический бинарь vpn-chain (musl): ядро,
+  CLI (clap), provision, recover-демон. Крейты: serde/serde_json, ureq+rustls,
+  x25519-dalek+base64, ipnet, anyhow/thiserror; SSH — системный ssh через
+  std::process::Command; без tokio (потоки std). bash — установщик (качает
+  prebuilt vpn-chain из Releases, приватный репо — --github-token).
+  Xray-core v26.11.9 (пин: версия должна совпадать с выходом, XHTTP
   чувствителен к версиям); amneziawg-go (тег v3.1.20261116, сборка из исходников)
   + amneziawg-tools v3.1.20260812 (prebuilt/сборка); nginx (заглушка; на выходах —
   SNI-карта); systemd; ufw; acme.sh. Целевые ОС: Ubuntu 24.04/26.04, Debian 12/13.
+  Репозиторий: github.com/LankoRu/vpn-chain. CI/CD — GitHub Actions по паттерну
+  vps-admin: fmt/clippy/test + static musl-бинари amd64/arm64 + auto-release
+  (push main → тег v0.1.x → Release с бинарями и sha256sums).
 
   ## Жёсткие ограничения
   - ЗАПРЕТ: любые изменения на зарубежных и русском VPS без явной команды
@@ -82,15 +89,17 @@ context: |
   - Реализация кода — только по команде пользователя через OpenSpec apply.
 
   ## Конвенции
-  - Тесты на каждую веху: unittest (парсеры/рендер/state/списки/nginx-маркеры) +
-    xray run -test на отрендеренных конфигах (локально macos-бинарь v26.11.9).
+  - Rust: cargo fmt + clippy -D warnings; тесты на каждую веху: cargo test
+    (парсеры/рендер/state/списки/nginx-маркеры) + xray run -test на рендерах
+    (локально macos-бинарь v26.11.9, в CI — linux).
   - Установщик идемпотентный, все настройки флагами (--yes для неинтерактива).
   - Применение конфига атомарное: рендер → temp → xray -test → замена → рестарт.
   - Документация и артефакты — на русском.
 
   ## Текущее состояние
   Исследование и согласование завершены (полное решение v2 — в памяти агента,
-  daily 2026-11-28). Реализация не начата. Вехи M1-M8 — в todo агента.
+  daily 2026-11-28). Язык реализации — Rust (решение пользователя 2026-11-28).
+  Реализация не начата. Вехи M1-M8 — в todo агента.
   Инвентарь серверов (адреса, роли, доступы) — в gitignored servers/inventory.md
   и локальной памяти агента; в tracked-файлах адреса не фиксировать.
 

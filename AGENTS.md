@@ -26,7 +26,7 @@ VPS**: RU-сайты напрямую, заблокированные — чер
 - **Серверы не трогать без явной команды**: зарубежные VPS и русский VPS —
   никаких изменений, деплоя, провижининга. Адреса и реквизиты — только в
   gitignored `servers/` и локальной памяти агента, в tracked-файлах не упоминать.
-  `provision-exit.py` и recover пишутся и тестируются на моках, но НЕ запускаются
+  `provision` и recover пишутся и тестируются на моках, но НЕ запускаются
   против реальных серверов до команды.
 - **vps-admin не используется** — провижининг/ротация только через 3x-ui API
   (Bearer + браузерный UA) и nginx.
@@ -46,21 +46,31 @@ VPS**: RU-сайты напрямую, заблокированные — чер
 
 ## Структура репозитория (план)
 
+Репозиторий: `github.com/LankoRu/vpn-chain` (remote origin настроен).
+
 - `openspec/` — specs/changes/config.yaml (контекст проекта и правила артефактов).
-- `install.sh` — установщик RU VPS (curl|bash, флаги, идемпотентный).
-- `scripts/vpn_chain.py` — ядро: state, парсеры vless:// и AWG-conf, рендер
-  xray.json, списки, AWG apply/release, CLI, recover.
-- `scripts/provision-exit.py` — провижининг выхода (3x-ui API + nginx-маркеры).
+- `Cargo.toml` + `src/` — единый бинарь `vpn-chain` (Rust): state, парсеры
+  vless:// и AWG-conf, рендер xray.json, списки, AWG apply/release, CLI,
+  recover-демон, provision (подкоманды).
+- `install.sh` — установщик RU VPS (curl|bash, флаги, идемпотентный): качает
+  prebuilt `vpn-chain` из Releases + xray/amneziawg-бинари, ставит юниты.
 - `config/*.tpl` — systemd-юниты (xray, awg@, lists timer, recover), nginx-заглушка.
-- `cli/vpn-chain` — обёртка CLI.
-- `tests/` — unittest + фикстуры; `xray run -test` на рендерах.
-- `servers/` — отчёты провижининга с секретами, **gitignored**.
+- `.github/workflows/ci.yml` — fmt/clippy/test + static musl-бинари (amd64/arm64)
+  + auto-release (паттерн vps-admin: push main → тег v0.1.x → Release + sha256).
+- `tests/` — интеграционные тесты + фикстуры; `xray run -test` на рендерах.
+- `servers/` — инвентарь и отчёты провижининга с секретами, **gitignored**.
 
 ## Конвенции кода
 
-- python3 stdlib без зависимостей (серверной Go не нужно — бинари prebuilt/сборка).
-- Тесты на каждую веху; применение конфига атомарное:
-  рендер → temp → `xray -test` → замена → рестарт.
+- **Rust** (edition 2021), один статический бинарь `vpn-chain` (musl):
+  clap (CLI), serde/serde_json (state/xray/API), ureq+rustls (HTTP),
+  x25519-dalek+base64 (Reality-ключи), ipnet (CIDR), anyhow/thiserror.
+  SSH — системный `ssh` через std::process::Command (без SSH-крейтов).
+  Без tokio: потоки std для проб/демона. `cargo fmt` + `clippy -D warnings`.
+- Серверные компоненты — бинари: vpn-chain из Releases, Xray pinned v26.11.9,
+  amneziawg-go (сборка) + amneziawg-tools (prebuilt/сборка). Go на сервере не нужен.
+- Тесты на каждую веху: cargo test (юнит) + xray run -test (интеграция);
+  применение конфига атомарное: рендер → temp → `xray -test` → замена → рестарт.
 - Установщик идемпотентный; повторный запуск = обновление, state сохраняется.
 - Списки: валидация + пороги, при сбое загрузки остаются старые.
 - Комментарии и документация — на русском.

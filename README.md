@@ -9,6 +9,10 @@
 **Статус:** исследование и согласование завершены, реализация не начата.
 Работа идёт по OpenSpec (spec-driven development).
 
+Репозиторий: [github.com/LankoRu/vpn-chain](https://github.com/LankoRu/vpn-chain).
+Стек: **Rust** (единый статический бинарь `vpn-chain`), bash-установщик,
+Xray v26.11.9, amneziawg-go (AWG 3.1 userspace), nginx, systemd.
+
 ## Как работать с проектом
 
 - Контекст и ограничения: `openspec/config.yaml`, инструкции агентам: `AGENTS.md`.
