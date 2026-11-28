@@ -5,103 +5,44 @@ context: |
   All artifacts must be written in ru.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
 
-  ## Проект
-  vpn-chain — сервис-прокси на русском VPS со сплит-роутингом: российские сайты
-  напрямую, заблокированные в РФ — через N зарубежных серверов (выходов) с
-  автоматическим перебором протоколов: VLESS+Reality, VLESS+XHTTP, AmneziaWG 3.1.
-  Сайты можно пинить на конкретный выход (пины строгие). Вход ≠ выход: клиенты
-  видят RU-IP, сайты — зарубежный IP выхода.
+  Проект: vpn-chain — сервис-прокси на русском VPS со сплит-роутингом:
+  RU-сайты напрямую, заблокированные в РФ — через N зарубежных выходов с
+  перебором протоколов (VLESS+Reality / VLESS+XHTTP / AmneziaWG 3.1),
+  строгие пины сайтов на выход. Единый статический бинарь на Rust +
+  bash-установщик. Репозиторий: github.com/LankoRu/vpn-chain.
 
-  ## Согласованная архитектура (решение v2, 2026-11-28)
-  - Инбаунд RU VPS: только 22/tcp (SSH) + 443/tcp наружу. На 443 — xray
-    VLESS+TCP+TLS (свой домен + Let's Encrypt) с fallbacks: path → XHTTP-инбаунд
-    (127.0.0.1:10090, случайный path, mode auto, xPaddingBytes 100-1000),
-    default → nginx-заглушка (127.0.0.1:8080). Голые SOCKS5/SS наружу НЕ
-    выставлять (сигнатурный блок ТСПУ); Reality на RU-IP с чужим SNI не использовать
-    (SNI/ASN mismatch). Локальные SOCKS/HTTP и тестовые SOCKS на путь — 127.0.0.1.
-  - Роутинг (порядок): private → direct; пины → bal-<exit>; RU (geosite:category-ru,
-    .ru/.su/.рф, geoip:ru, itdoginfo outside-raw) → direct; antifilter IP+домены,
-    itdoginfo inside-raw + Services/*, кастомные правила → bal-auto; остальное →
-    direct (дефолт настраивается).
-  - Выходы: произвольное число, exit add/remove. На выход: <name>-reality (tcp),
-    <name>-xhttp, <name>-awg (freedom + sockopt.mark → ip rule → таблица →
-    awg-<name>). Balancers leastPing + fallbackTag (bal-auto → direct,
-    bal-X → X-awg). burstObservatory: GET https://speed.cloudflare.com/__down?bytes=65536
-    (GET дочитывает тело — ловит РКН-заморозку после ~16КБ; generate_204 НЕ ловит),
-    interval 30s, sampling 2, timeout 8-10s.
-  - AWG: userspace amneziawg-go (-f) + awg setconf, без модуля ядра; шаблонный
-    юнит vpn-chain-awg@<name>; MTU 1280; параметры 3.1 из конфига байт-в-байт.
-  - Списки (daily timer, доверенные источники): antifilter.download (данные РКН,
-    обновление 30 мин): ip.lst (~36k) + subnet.lst + community.lst;
-    community.antifilter.download domains.lst; itdoginfo/allow-domains:
-    inside-raw = заблокированные (→ туннель), outside-raw = RU-сервисы с геоблоком
-    (gosuslugi/mos.ru/ozon → DIRECT), Services/*.lst; Loyalsoldier geosite/geoip
-    (category-ru, geoip:ru, sha256). Валидация + xray -test перед рестартом;
-    при сбое загрузки — старые списки.
-  - Провижининг выходов (подкоманда vpn-chain provision, с рабочей машины по SSH): напрямую
-    3x-ui API (Bearer XUI_TOKEN из /etc/shvpn/env.sh + браузерный UA). На выходе
-    создаются ВЫДЕЛЕННЫЕ chain-инбаунды (свои ключи/SNI/path, remark vpn-chain-*):
-    chain-reality (tcpSettings.acceptProxyProtocol=true), chain-xhttp
-    (sockopt.acceptProxyProtocol=true) — nginx stream-роутер шлёт PROXY v1 во все
-    апстримы. AWG — отдельный пир chain-ru-awg в существующем amneziawg-инбаунде
-    (обфускация инбаунда общая, не ротируется). SNI-карта nginx: маркерные блоки
-    BEGIN/END vpn-chain (идемпотентно, nginx -t + reload, ре-ассерт при затирании).
-    SNI-доноры из пула без коллизий, валидация TLS1.3+H2.
-  - Автомат recover (демон): состояния HEALTHY/DEGRADED/DEAD/QUARANTINE;
-    диагностика (локальный интернет, малая проба vs 64КБ, AWG handshake, SSH,
-    взгляд через другой живой выход); лестница ротации ТОЛЬКО chain-инбаундов:
-    SNI/dest chain-reality → SNI/path chain-xhttp → реген ключей → карантин;
-    backoff ≥10-15 мин, ≤6 шагов/сутки; после шага — обновить state RU, рендер,
-    рестарт, проба. Никогда не ротировать живой выход. Управление выходом по
-    цепочке: SSH direct → SSH через SOCKS awg-пути → через другой живой выход.
-    dry-run, pause/resume, уведомления (опц. Telegram через живой путь).
-  - CLI vpn-chain + state.json (/etc/vpn-chain/) — единый источник правды:
-    exit/pin/force/block/direct/status/update/clients/logs/recover.
-    force персистентный (state → рендер → рестарт).
-
-  ## Стек
-  **Rust** (edition 2021) — единый статический бинарь vpn-chain (musl): ядро,
-  CLI (clap), provision, recover-демон. Крейты: serde/serde_json, ureq+rustls,
-  x25519-dalek+base64, ipnet, anyhow/thiserror; SSH — системный ssh через
-  std::process::Command; без tokio (потоки std). bash — установщик (качает
-  prebuilt vpn-chain из Releases, приватный репо — --github-token).
-  Xray-core v26.11.9 (пин: версия должна совпадать с выходом, XHTTP
-  чувствителен к версиям); amneziawg-go (тег v3.1.20261116, сборка из исходников)
-  + amneziawg-tools v3.1.20260812 (prebuilt/сборка); nginx (заглушка; на выходах —
-  SNI-карта); systemd; ufw; acme.sh. Целевые ОС: Ubuntu 24.04/26.04, Debian 12/13.
-  Репозиторий: github.com/LankoRu/vpn-chain. CI/CD — GitHub Actions по паттерну
-  vps-admin: fmt/clippy/test + static musl-бинари amd64/arm64 + auto-release
-  (push main → тег v0.1.x → Release с бинарями и sha256sums).
+  Полное согласованное решение (архитектура v2) — в памяти агента (daily
+  2026-11-28) и оформляется в артефакты OpenSpec (proposal/design/specs).
+  Инвентарь серверов — gitignored servers/inventory.md. Дизайн в этот файл
+  не дублировать: context — только фон и ограничения.
 
   ## Жёсткие ограничения
-  - ЗАПРЕТ: любые изменения на зарубежных и русском VPS без явной команды
-    пользователя. provision-exit.py и recover пишутся, но НЕ запускаются до команды.
-  - vps-admin НЕ используется (ни API, ни зависимости).
-  - LLM-агента на VPS нет (автомат детерминированный).
-  - ЗАПРЕЩЕНО: записывать IP-адреса, хостнеймы, домены и реквизиты серверов,
-    ключи/токены/пароли в любые tracked-файлы репо, ВКЛЮЧАЯ артефакты OpenSpec
-    (proposal/specs/design/tasks) и commit messages. Только gitignored servers/,
-    /etc/vpn-chain (600) на сервере и локальная память агента. В артефактах —
-    обобщённые роли («выход SE», «русский VPS»). Перед коммитом — проверка
-    диффа на IP/секреты; при утечке — переписать историю и доложить пользователю.
-  - Наружу на RU VPS: 22/tcp + 443/tcp; на выходах ничего нового не открывать
-    (chain-инбаунды через существующую SNI-карту 443).
+  - Серверы (зарубежные и RU) не трогать без явной команды пользователя;
+    provision/recover пишутся и тестируются на моках, против реальных серверов
+    не запускаются до команды.
   - Реализация кода — только по команде пользователя через OpenSpec apply.
+  - vps-admin не используется; LLM-агента на VPS нет (автомат детерминированный).
+  - ЗАПРЕЩЕНО: IP/хостнеймы/домены/реквизиты серверов, ключи/токены/пароли в
+    tracked-файлах (включая артефакты OpenSpec и commit messages). Только
+    gitignored servers/, /etc/vpn-chain (600) на сервере, локальная память.
+    В артефактах — обобщённые роли («выход SE», «русский VPS»). Перед коммитом —
+    проверка диффа; при утечке — переписать историю и доложить пользователю.
+  - Наружу RU VPS: 22/tcp + 443/tcp; на выходах новых портов не открывать.
+  - Xray pinned v26.11.9 (версия обязана совпадать с выходом — XHTTP).
+  - Списки блокировок — только доверенные источники (antifilter/itdoginfo/
+    Loyalsoldier), обновление daily, валидация; при сбое загрузки — старые.
 
-  ## Конвенции
-  - Rust: cargo fmt + clippy -D warnings; тесты на каждую веху: cargo test
-    (парсеры/рендер/state/списки/nginx-маркеры) + xray run -test на рендерах
-    (локально macos-бинарь v26.11.9, в CI — linux).
-  - Установщик идемпотентный, все настройки флагами (--yes для неинтерактива).
+  ## Стек и конвенции
+  - Rust (edition 2021), один musl-бинарь vpn-chain: clap, serde/serde_json,
+    ureq+rustls, x25519-dalek, ipnet, anyhow; SSH — системный ssh через
+    Command; без tokio (потоки std).
+  - CI: GitHub Actions (fmt/clippy/test + static musl amd64/arm64 +
+    auto-release v0.1.x, паттерн vps-admin); установщик качает бинарь из
+    Releases (приватный репо — --github-token).
+  - Тесты на каждую веху: cargo test + xray run -test на рендерах.
   - Применение конфига атомарное: рендер → temp → xray -test → замена → рестарт.
+  - Установщик идемпотентный, все настройки флагами (--yes).
   - Документация и артефакты — на русском.
-
-  ## Текущее состояние
-  Исследование и согласование завершены (полное решение v2 — в памяти агента,
-  daily 2026-11-28). Язык реализации — Rust (решение пользователя 2026-11-28).
-  Реализация не начата. Вехи M1-M8 — в todo агента.
-  Инвентарь серверов (адреса, роли, доступы) — в gitignored servers/inventory.md
-  и локальной памяти агента; в tracked-файлах адреса не фиксировать.
 
 rules:
   proposal:
