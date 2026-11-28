@@ -13,14 +13,15 @@ VPS**: RU-сайты напрямую, заблокированные — чер
 
 1. **Любая работа над кодом начинается с change**: `/openspec-propose` (или
    explore → new → continue). Артефакты: proposal → specs (delta) → design →
-   tasks.Planning boundary: propose создаёт ТОЛЬКО план, код не трогает.
+   tasks. Planning boundary: propose создаёт ТОЛЬКО план, код не трогает.
 2. **Реализация — только по явной команде пользователя** через
    `/openspec-apply-change` (задачи из `tasks.md`). Без команды — не писать код.
 3. Перед архивом — `/openspec-verify-change`; архив (`/openspec-archive-change`)
    обновляет `openspec/specs/` — после архива specs = источник правды о поведении.
 4. Артефакты — на русском (структурные заголовки и SHALL/MUST — по-английски).
-5. Не плодить параллельные планы: todo агента отражает вехи M1–M8, детали — в
-   change OpenSpec.
+5. Не плодить параллельные планы: todo агента отражает вехи M1–M8 + CI/CD,
+   детали — в change OpenSpec.
+6. **Push в origin — только по явной команде пользователя** (как и деплой).
 
 ## Жёсткие ограничения (не обходить)
 
@@ -45,11 +46,18 @@ VPS**: RU-сайты напрямую, заблокированные — чер
 - **Xray pinned v26.11.9** (совпадение с версией выхода обязательно для XHTTP).
 - Наружу RU VPS: 22/tcp + 443/tcp. На выходах новых портов не открывать.
 
-## Структура репозитория (план)
+## Структура репозитория
 
-Репозиторий: `github.com/LankoRu/vpn-chain` (remote origin настроен).
+Репозиторий: `github.com/LankoRu/vpn-chain` (remote origin настроен, push по команде).
 
-- `openspec/` — specs/changes/config.yaml (контекст проекта и правила артефактов).
+Уже есть:
+- `openspec/` — config.yaml (фон + ограничения + правила артефактов), specs/,
+  changes/; CLI `openspec` установлен (standalone, `~/.local/bin`), скиллы для pi
+  в `~/.agents/skills/` (подхватываются при старте сессии).
+- `AGENTS.md`, `README.md`, `.gitignore`; git-ветка `main`.
+- `servers/` — инвентарь и отчёты провижининга с секретами, **gitignored**.
+
+План (создаётся через OpenSpec apply):
 - `Cargo.toml` + `src/` — единый бинарь `vpn-chain` (Rust): state, парсеры
   vless:// и AWG-conf, рендер xray.json, списки, AWG apply/release, CLI,
   recover-демон, provision (подкоманды).
@@ -59,7 +67,6 @@ VPS**: RU-сайты напрямую, заблокированные — чер
 - `.github/workflows/ci.yml` — fmt/clippy/test + static musl-бинари (amd64/arm64)
   + auto-release (паттерн vps-admin: push main → тег v0.1.x → Release + sha256).
 - `tests/` — интеграционные тесты + фикстуры; `xray run -test` на рендерах.
-- `servers/` — инвентарь и отчёты провижининга с секретами, **gitignored**.
 
 ## Конвенции кода
 
@@ -68,8 +75,10 @@ VPS**: RU-сайты напрямую, заблокированные — чер
   x25519-dalek+base64 (Reality-ключи), ipnet (CIDR), anyhow/thiserror.
   SSH — системный `ssh` через std::process::Command (без SSH-крейтов).
   Без tokio: потоки std для проб/демона. `cargo fmt` + `clippy -D warnings`.
-- Серверные компоненты — бинари: vpn-chain из Releases, Xray pinned v26.11.9,
-  amneziawg-go (сборка) + amneziawg-tools (prebuilt/сборка). Go на сервере не нужен.
+- Серверные компоненты — бинари: `vpn-chain` и `amneziawg-go` из Releases
+  (CI собирает оба, pinned-теги; fallback — сборка amneziawg-go на сервере),
+  Xray pinned v26.11.9, amneziawg-tools (prebuilt/сборка). Компиляторы на
+  сервере не нужны (кроме fallback-сборки).
 - Тесты на каждую веху: cargo test (юнит) + xray run -test (интеграция);
   применение конфига атомарное: рендер → temp → `xray -test` → замена → рестарт.
 - Установщик идемпотентный; повторный запуск = обновление, state сохраняется.
@@ -87,8 +96,17 @@ VPS**: RU-сайты напрямую, заблокированные — чер
    геоблоком (→ DIRECT). Не перепутать.
 4. AWG-инбаунд выхода: обфускация общая (не ротировать), пир — независим.
    Конфиг 3.1 из панели — байт-в-байт; Address/DNS/MTU в setconf не передаются.
-5. 3x-ui API: Bearer-токен + браузерный User-Agent (дефолтный Go/Python UA режется).
+5. 3x-ui API: Bearer-токен + браузерный User-Agent (дефолтный UA HTTP-клиентов
+   режется).
 6. SNI-карта выхода управляется маркерными блоками vpn-chain; при затирании
    (например, перегенерации) — ре-ассерт, `nginx -t` перед reload.
 7. Заморозка/TSPU: >3 рукопожатий к одному SNI за секунды → блок ~2 мин;
    ротации только с backoff, никогда не ротировать живой выход.
+
+## Текущее состояние (2026-11-28)
+
+- Инфраструктура OpenSpec готова (init, скиллы, doctor ok); git `main`,
+  origin настроен; локальный тулчейн rustc/cargo 1.100.1.
+- Исследование и согласование завершены; **реализация не начата**.
+- Первый шаг по команде: `/openspec-propose` — оформить решение v2 из памяти
+  в change (proposal/specs/design/tasks), затем apply по вехам todo.
