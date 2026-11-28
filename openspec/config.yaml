@@ -1,0 +1,104 @@
+schema: spec-driven
+
+context: |
+  Language: ru
+  All artifacts must be written in ru.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  ## Проект
+  vpn-chain — сервис-прокси на русском VPS со сплит-роутингом: российские сайты
+  напрямую, заблокированные в РФ — через N зарубежных серверов (выходов) с
+  автоматическим перебором протоколов: VLESS+Reality, VLESS+XHTTP, AmneziaWG 3.1.
+  Сайты можно пинить на конкретный выход (пины строгие). Вход ≠ выход: клиенты
+  видят RU-IP, сайты — зарубежный IP выхода.
+
+  ## Согласованная архитектура (решение v2, 2026-11-28)
+  - Инбаунд RU VPS: только 22/tcp (SSH) + 443/tcp наружу. На 443 — xray
+    VLESS+TCP+TLS (свой домен + Let's Encrypt) с fallbacks: path → XHTTP-инбаунд
+    (127.0.0.1:10090, случайный path, mode auto, xPaddingBytes 100-1000),
+    default → nginx-заглушка (127.0.0.1:8080). Голые SOCKS5/SS наружу НЕ
+    выставлять (сигнатурный блок ТСПУ); Reality на RU-IP с чужим SNI не использовать
+    (SNI/ASN mismatch). Локальные SOCKS/HTTP и тестовые SOCKS на путь — 127.0.0.1.
+  - Роутинг (порядок): private → direct; пины → bal-<exit>; RU (geosite:category-ru,
+    .ru/.su/.рф, geoip:ru, itdoginfo outside-raw) → direct; antifilter IP+домены,
+    itdoginfo inside-raw + Services/*, кастомные правила → bal-auto; остальное →
+    direct (дефолт настраивается).
+  - Выходы: произвольное число, exit add/remove. На выход: <name>-reality (tcp),
+    <name>-xhttp, <name>-awg (freedom + sockopt.mark → ip rule → таблица →
+    awg-<name>). Balancers leastPing + fallbackTag (bal-auto → direct,
+    bal-X → X-awg). burstObservatory: GET https://speed.cloudflare.com/__down?bytes=65536
+    (GET дочитывает тело — ловит РКН-заморозку после ~16КБ; generate_204 НЕ ловит),
+    interval 30s, sampling 2, timeout 8-10s.
+  - AWG: userspace amneziawg-go (-f) + awg setconf, без модуля ядра; шаблонный
+    юнит vpn-chain-awg@<name>; MTU 1280; параметры 3.1 из конфига байт-в-байт.
+  - Списки (daily timer, доверенные источники): antifilter.download (данные РКН,
+    обновление 30 мин): ip.lst (~36k) + subnet.lst + community.lst;
+    community.antifilter.download domains.lst; itdoginfo/allow-domains:
+    inside-raw = заблокированные (→ туннель), outside-raw = RU-сервисы с геоблоком
+    (gosuslugi/mos.ru/ozon → DIRECT), Services/*.lst; Loyalsoldier geosite/geoip
+    (category-ru, geoip:ru, sha256). Валидация + xray -test перед рестартом;
+    при сбое загрузки — старые списки.
+  - Провижининг выходов (provision-exit.py, с рабочей машины по SSH): напрямую
+    3x-ui API (Bearer XUI_TOKEN из /etc/shvpn/env.sh + браузерный UA). На выходе
+    создаются ВЫДЕЛЕННЫЕ chain-инбаунды (свои ключи/SNI/path, remark vpn-chain-*):
+    chain-reality (tcpSettings.acceptProxyProtocol=true), chain-xhttp
+    (sockopt.acceptProxyProtocol=true) — nginx stream-роутер шлёт PROXY v1 во все
+    апстримы. AWG — отдельный пир chain-ru-awg в существующем amneziawg-инбаунде
+    (обфускация инбаунда общая, не ротируется). SNI-карта nginx: маркерные блоки
+    BEGIN/END vpn-chain (идемпотентно, nginx -t + reload, ре-ассерт при затирании).
+    SNI-доноры из пула без коллизий, валидация TLS1.3+H2.
+  - Автомат recover (демон): состояния HEALTHY/DEGRADED/DEAD/QUARANTINE;
+    диагностика (локальный интернет, малая проба vs 64КБ, AWG handshake, SSH,
+    взгляд через другой живой выход); лестница ротации ТОЛЬКО chain-инбаундов:
+    SNI/dest chain-reality → SNI/path chain-xhttp → реген ключей → карантин;
+    backoff ≥10-15 мин, ≤6 шагов/сутки; после шага — обновить state RU, рендер,
+    рестарт, проба. Никогда не ротировать живой выход. Управление выходом по
+    цепочке: SSH direct → SSH через SOCKS awg-пути → через другой живой выход.
+    dry-run, pause/resume, уведомления (опц. Telegram через живой путь).
+  - CLI vpn-chain + state.json (/etc/vpn-chain/) — единый источник правды:
+    exit/pin/force/block/direct/status/update/clients/logs/recover.
+    force персистентный (state → рендер → рестарт).
+
+  ## Стек
+  python3 (stdlib, без зависимостей) — ядро/CLI/provision/recover; bash —
+  установщик; Xray-core v26.11.9 (пин: версия должна совпадать с выходом, XHTTP
+  чувствителен к версиям); amneziawg-go (тег v3.1.20261116, сборка из исходников)
+  + amneziawg-tools v3.1.20260812 (prebuilt/сборка); nginx (заглушка; на выходах —
+  SNI-карта); systemd; ufw; acme.sh. Целевые ОС: Ubuntu 24.04/26.04, Debian 12/13.
+
+  ## Жёсткие ограничения
+  - ЗАПРЕТ: любые изменения на зарубежных и русском VPS без явной команды
+    пользователя. provision-exit.py и recover пишутся, но НЕ запускаются до команды.
+  - vps-admin НЕ используется (ни API, ни зависимости).
+  - LLM-агента на VPS нет (автомат детерминированный).
+  - Секреты и адреса серверов: только /etc/vpn-chain (600) и gitignored servers/;
+    не коммитить ключи/токены/пароли/IP.
+  - Наружу на RU VPS: 22/tcp + 443/tcp; на выходах ничего нового не открывать
+    (chain-инбаунды через существующую SNI-карту 443).
+  - Реализация кода — только по команде пользователя через OpenSpec apply.
+
+  ## Конвенции
+  - Тесты на каждую веху: unittest (парсеры/рендер/state/списки/nginx-маркеры) +
+    xray run -test на отрендеренных конфигах (локально macos-бинарь v26.11.9).
+  - Установщик идемпотентный, все настройки флагами (--yes для неинтерактива).
+  - Применение конфига атомарное: рендер → temp → xray -test → замена → рестарт.
+  - Документация и артефакты — на русском.
+
+  ## Текущее состояние
+  Исследование и согласование завершены (полное решение v2 — в памяти агента,
+  daily 2026-11-28). Реализация не начата. Вехи M1-M8 — в todo агента.
+  Инвентарь серверов (адреса, роли, доступы) — в gitignored servers/inventory.md
+  и локальной памяти агента; в tracked-файлах адреса не фиксировать.
+
+rules:
+  proposal:
+    - Keep proposals under 500 words
+    - Always state what is out of scope
+    - Шаги, затрагивающие серверы, помечать как требующие явной команды пользователя
+  design:
+    - Фиксировать принятые решения и обоснования; открытые вопросы помечать явно
+    - Не противоречить жёстким ограничениям из context
+  tasks:
+    - Break tasks into chunks of max 2 hours
+    - Каждая задача содержит способ проверки (тест/команда)
+    - Шаги с изменением серверов выносить отдельно и помечать «только по команде»
