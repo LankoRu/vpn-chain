@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::apply::{apply, ApplyOutcome, ConfigValidator, ServiceRestarter};
+use crate::lists::{UpdatePaths, UreqFetcher};
 use crate::parsers::{parse_awg_conf, parse_vless, parse_vpn_link, VlessPath};
 use crate::render::Lists;
 use crate::state::{DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, State};
@@ -70,6 +71,24 @@ pub enum Command {
         /// Файл со списками доменов и подсетей (JSON).
         #[arg(long)]
         lists: Option<PathBuf>,
+    },
+    /// Обновить списки и geodata, перерендерить и применить конфиг.
+    Update {
+        /// Куда записать `lists.json` (рядом — `meta.json`).
+        #[arg(long, default_value = "lists.json")]
+        lists_path: PathBuf,
+        /// Каталог ассетов xray для geosite.dat/geoip.dat.
+        #[arg(long, default_value = "assets/xray")]
+        assets_dir: PathBuf,
+        /// Путь целевого xray-конфига.
+        #[arg(long)]
+        config: PathBuf,
+        /// Имя systemd-юнита для рестарта.
+        #[arg(long)]
+        unit: String,
+        /// Путь к бинарю xray для `xray run -test`.
+        #[arg(long, default_value = "xray")]
+        xray: PathBuf,
     },
     /// Операции с выходами.
     Exit {
@@ -198,6 +217,24 @@ pub fn run(
             validators,
             restarters,
         ),
+        Command::Update {
+            lists_path,
+            assets_dir,
+            config,
+            unit,
+            xray,
+        } => cmd_update(
+            UpdateCommand {
+                state_path: &state_path,
+                lists_path: &lists_path,
+                assets_dir: &assets_dir,
+                config: &config,
+                unit: &unit,
+                xray: &xray,
+            },
+            validators,
+            restarters,
+        ),
         Command::Exit { command } => cmd_exit(&state_path, command),
     }
 }
@@ -268,6 +305,63 @@ fn cmd_render(
         match outcome {
             ApplyOutcome::Applied => format!("конфиг применён: {}", config.display()),
             ApplyOutcome::Unchanged => format!("конфиг не изменился: {}", config.display()),
+        }
+    );
+    Ok(())
+}
+
+/// Аргументы команды `update` (группировка, чтобы не разрастаться параметрами).
+struct UpdateCommand<'a> {
+    state_path: &'a Path,
+    lists_path: &'a Path,
+    assets_dir: &'a Path,
+    config: &'a Path,
+    unit: &'a str,
+    xray: &'a Path,
+}
+
+fn cmd_update(
+    command: UpdateCommand<'_>,
+    validators: &dyn ValidatorProvider,
+    restarters: &dyn RestarterProvider,
+) -> Result<()> {
+    let state = load_state(command.state_path)?;
+    let validator = validators.validator(command.xray);
+    let restarter = restarters.restarter(command.unit);
+    let report = crate::lists::update(
+        &UreqFetcher,
+        &state,
+        &UpdatePaths {
+            lists_path: command.lists_path,
+            assets_dir: command.assets_dir,
+            config: command.config,
+        },
+        &*validator,
+        &*restarter,
+    )
+    .with_context(|| format!("обновление списков `{}`", command.lists_path.display()))?;
+    println!(
+        "списки обновлены: {} (blocked {}/{}, ru {}/{}); источников {}",
+        command.lists_path.display(),
+        report.lists.blocked_domains.len(),
+        report.lists.blocked_subnets.len(),
+        report.lists.ru_domains.len(),
+        report.lists.ru_subnets.len(),
+        report.meta.sources.len(),
+    );
+    let geodata: Vec<String> = report
+        .geodata
+        .iter()
+        .map(|asset| format!("{} ({} Б)", asset.name, asset.bytes))
+        .collect();
+    println!("geodata проверена: {}", geodata.join(", "));
+    println!(
+        "{}",
+        match report.outcome {
+            ApplyOutcome::Applied => format!("конфиг применён: {}", command.config.display()),
+            ApplyOutcome::Unchanged => {
+                format!("конфиг не изменился: {}", command.config.display())
+            }
         }
     );
     Ok(())

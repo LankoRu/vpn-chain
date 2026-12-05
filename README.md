@@ -33,4 +33,11 @@ Xray v26.11.9, amneziawg-go (AWG 3.1 userspace), nginx, systemd.
                                      → зарубежный VPS → интернет (вход ≠ выход)
 ```
 
+## Списки и geodata
+
+`vpn-chain update` загружает списки antifilter/community.antifilter, itdoginfo и
+Loyalsoldier, валидирует их по порогам, атомарно пишет `lists.json`/`meta.json`
+и перерендеривает конфиг. Источники, семантика inside/outside, пороги и
+отказоустойчивость описаны в [`docs/lists.md`](docs/lists.md).
+
 Подробности согласованного решения — в `openspec/config.yaml` (context).

@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod cli;
+pub mod lists;
 pub mod parsers;
 pub mod render;
 pub mod state;
@@ -13,6 +14,12 @@ pub use apply::{
 pub use cli::{
     run, Cli, Command, ExitCommand, ForceArg, RestarterProvider, SystemRestarterProvider,
     SystemValidatorProvider, ValidatorProvider,
+};
+pub use lists::{
+    default_sources, download_lists, meta_path, parse_cidr_list, parse_domain_list, refresh_lists,
+    save_lists, sha256_hex, update, update_geodata, FetchError, Fetcher, GeoAsset, ListCounts,
+    ListsError, ListsMeta, Source, SourceRecord, SourceTarget, UpdatePaths, UpdateReport,
+    UreqFetcher,
 };
 pub use parsers::{
     parse_awg_conf, parse_vless, parse_vless_reality, parse_vless_xhttp, parse_vpn_link,
