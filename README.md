@@ -40,4 +40,12 @@ Loyalsoldier, валидирует их по порогам, атомарно п
 и перерендеривает конфиг. Источники, семантика inside/outside, пороги и
 отказоустойчивость описаны в [`docs/lists.md`](docs/lists.md).
 
+## AWG-туннели (userspace)
+
+`vpn-chain awg apply` поднимает AWG-вход (`awg-in`) и выходы (`awg-<имя>`) через
+userspace `amneziawg-go`, настраивает маршрутизацию по fwmark и nft-правила
+tproxy; `awg release` снимает их. Юнит `vpn-chain-awg@` поднимает интерфейс и
+вызывает `vpn-chain awg-setup %i`. Userspace-режим, марки, tproxy и ограничения
+описаны в [`docs/awg.md`](docs/awg.md).
+
 Подробности согласованного решения — в `openspec/config.yaml` (context).

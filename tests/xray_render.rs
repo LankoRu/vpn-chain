@@ -11,8 +11,8 @@ use std::process::Command;
 
 use vpn_chain::render::{render, Lists};
 use vpn_chain::state::{
-    AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Pin, Probes, RealityInbound, RealityPath,
-    State, User, XhttpPath,
+    AwgInbound, AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Pin, Probes, RealityInbound,
+    RealityPath, State, User, XhttpPath,
 };
 
 fn reality_path(host: &str) -> RealityPath {
@@ -66,6 +66,13 @@ fn base_state() -> State {
                 short_ids: vec!["ab12".to_string(), "".to_string()],
                 dest: "127.0.0.1:8443".to_string(),
             },
+            awg: Some(AwgInbound {
+                private_key: "entrance-awg-private-key".to_string(),
+                listen_port: 443,
+                subnet: "10.9.0.0/24".parse().unwrap(),
+                mtu: 1280,
+                obfuscation: Default::default(),
+            }),
             ru_egress_ip: None,
         },
         users: vec![User {
@@ -73,6 +80,7 @@ fn base_state() -> State {
             name: "alice".to_string(),
             reality_uuid: "33333333-3333-3333-3333-333333333333".to_string(),
             awg_public_key: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_string(),
+            awg_address: "10.9.0.2".parse().unwrap(),
         }],
         exits: vec![],
         pins: vec![],

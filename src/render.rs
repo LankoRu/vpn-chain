@@ -57,7 +57,8 @@ const DNS_OUTBOUND_TAG: &str = "dns-out";
 const GLOBAL_BALANCER_TAG: &str = "bal-auto";
 
 /// Порт dokodemo-door tproxy-инбаунда (nftables перенаправляет сюда AWG-подсеть).
-const TPROXY_PORT: u16 = 12345;
+/// Общий с awg_apply: nft tproxy обязан целиться в тот же порт.
+pub(crate) const TPROXY_PORT: u16 = 12345;
 /// Порт локального dokodemo-door для gRPC API (stats).
 const API_PORT: u16 = 10085;
 /// Первый порт тестовых SOCKS; далее по одному на путь в порядке рендера.
@@ -530,7 +531,7 @@ impl Lists {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AwgPath, Entrance, Pin, Probes, RealityInbound, User};
+    use crate::state::{AwgInbound, AwgPath, Entrance, Pin, Probes, RealityInbound, User};
 
     fn sample_state() -> State {
         State {
@@ -541,6 +542,13 @@ mod tests {
                     short_ids: vec!["ab12".to_string()],
                     dest: "127.0.0.1:8443".to_string(),
                 },
+                awg: Some(AwgInbound {
+                    private_key: "entrance-awg-private-key".to_string(),
+                    listen_port: 443,
+                    subnet: "10.9.0.0/24".parse().unwrap(),
+                    mtu: 1280,
+                    obfuscation: Default::default(),
+                }),
                 ru_egress_ip: None,
             },
             users: vec![User {
@@ -548,6 +556,7 @@ mod tests {
                 name: "alice".to_string(),
                 reality_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
                 awg_public_key: "user-awg-public-key".to_string(),
+                awg_address: "10.9.0.2".parse().unwrap(),
             }],
             exits: vec![
                 Exit {
@@ -1102,13 +1111,13 @@ mod tests {
     }
 
     #[test]
-    fn reserved_tproxy_fwmark_is_rejected_by_render() {
+    fn fwmark_below_base_is_rejected_by_render() {
         let mut state = sample_state();
-        state.exits[0].fwmark = 1;
+        state.exits[0].fwmark = 100;
         let error = render(&state, &sample_lists()).unwrap_err();
         assert!(matches!(
             error,
-            RenderError::InvalidState(StateError::ReservedFwmark(1))
+            RenderError::InvalidState(StateError::FwmarkBelowBase(100))
         ));
     }
 

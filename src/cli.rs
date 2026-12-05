@@ -17,13 +17,13 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::apply::{apply, ApplyOutcome, ConfigValidator, ServiceRestarter};
+use crate::awg_apply::{apply_awg, release_awg, setup_awg_interface, CommandRunner};
 use crate::lists::{UpdatePaths, UreqFetcher};
 use crate::parsers::{parse_awg_conf, parse_vless, parse_vpn_link, VlessPath};
 use crate::render::Lists;
-use crate::state::{DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, State};
-
-/// Минимальный fwmark для выхода: ниже заняты марки tproxy (1-2).
-const FWMARK_BASE: u32 = 0x100;
+use crate::state::{
+    DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, State, FWMARK_BASE,
+};
 
 /// Управление цепочкой прокси vpn-chain.
 #[derive(Debug, Parser)]
@@ -94,6 +94,30 @@ pub enum Command {
     Exit {
         #[command(subcommand)]
         command: ExitCommand,
+    },
+    /// Операции с AWG-интерфейсами (userspace amneziawg-go).
+    Awg {
+        #[command(subcommand)]
+        command: AwgCommand,
+    },
+    /// Настроить уже поднятый AWG-интерфейс (вызывается юнитом
+    /// `vpn-chain-awg@` как ExecStartPost после `amneziawg-go -f %i`).
+    AwgSetup {
+        /// Имя интерфейса: `awg-in` (вход) или `awg-<выход>`.
+        iface: String,
+    },
+}
+
+/// Операции с AWG-интерфейсами.
+#[derive(Debug, Subcommand)]
+pub enum AwgCommand {
+    /// Поднять AWG-вход и выходы с AWG-путём (идемпотентно).
+    Apply,
+    /// Снять AWG-интерфейсы; без `--name` — все вместе со входом.
+    Release {
+        /// Имя выхода; по умолчанию снимаются все выходы и вход.
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 
@@ -185,7 +209,7 @@ impl RestarterProvider for SystemRestarterProvider {
     }
 }
 
-/// Выполняет разобранную команду CLI.
+/// Выполняет разобранную команду CLI с системным раннером команд.
 ///
 /// Фабрики валидатора и рестартера передаются снаружи: боевые — из `main`,
 /// mock-объекты — из тестов.
@@ -193,6 +217,23 @@ pub fn run(
     cli: Cli,
     validators: &dyn ValidatorProvider,
     restarters: &dyn RestarterProvider,
+) -> Result<()> {
+    run_with_runner(
+        cli,
+        validators,
+        restarters,
+        &crate::awg_apply::SystemCommandRunner,
+    )
+}
+
+/// Выполняет разобранную команду CLI с заданным раннером системных команд:
+/// тесты подставляют mock и проверяют последовательность без реальных
+/// интерфейсов.
+pub fn run_with_runner(
+    cli: Cli,
+    validators: &dyn ValidatorProvider,
+    restarters: &dyn RestarterProvider,
+    runner: &dyn CommandRunner,
 ) -> Result<()> {
     let state_path = cli.state.clone();
     match cli.command {
@@ -236,6 +277,8 @@ pub fn run(
             restarters,
         ),
         Command::Exit { command } => cmd_exit(&state_path, command),
+        Command::Awg { command } => cmd_awg(&state_path, command, runner),
+        Command::AwgSetup { iface } => cmd_awg_setup(&state_path, &iface, runner),
     }
 }
 
@@ -263,6 +306,7 @@ fn cmd_init(
                 short_ids: vec![String::new()],
                 dest,
             },
+            awg: None,
             ru_egress_ip,
         },
         users: Vec::new(),
@@ -422,6 +466,36 @@ fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
     }
 }
 
+/// Команды `awg`: подъём и снятие AWG-интерфейсов поверх движка
+/// [`crate::awg_apply`]. Ошибки движка — с контекстом команды.
+fn cmd_awg(state_path: &Path, command: AwgCommand, runner: &dyn CommandRunner) -> Result<()> {
+    let state = load_state(state_path)?;
+    match command {
+        AwgCommand::Apply => {
+            apply_awg(&state, runner).context("применение AWG-интерфейсов")?;
+            println!("AWG-интерфейсы применены");
+        }
+        AwgCommand::Release { name } => {
+            release_awg(&state, name.as_deref(), runner).context("снятие AWG-интерфейсов")?;
+            match name {
+                Some(name) => println!("AWG-интерфейс выхода `{name}` снят"),
+                None => println!("AWG-интерфейсы сняты"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Команда `awg-setup <iface>`: настраивает интерфейс, уже поднятый
+/// `amneziawg-go -f <iface>` (ExecStartPost юнита `vpn-chain-awg@`).
+fn cmd_awg_setup(state_path: &Path, iface: &str, runner: &dyn CommandRunner) -> Result<()> {
+    let state = load_state(state_path)?;
+    setup_awg_interface(&state, iface, runner)
+        .with_context(|| format!("настройка AWG-интерфейса `{iface}`"))?;
+    println!("AWG-интерфейс настроен: {iface}");
+    Ok(())
+}
+
 /// Собирает выход из ссылок и конфигов.
 fn build_exit(
     name: &str,
@@ -546,7 +620,7 @@ pub fn load_lists(path: Option<&Path>) -> Result<Lists> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_awg_source, Cli, Command, ExitCommand};
+    use super::{parse_awg_source, AwgCommand, Cli, Command, ExitCommand};
     use clap::Parser;
 
     #[test]
@@ -579,6 +653,34 @@ mod tests {
             Command::Exit {
                 command: ExitCommand::Remove { name }
             } if name == "se"
+        ));
+    }
+
+    #[test]
+    fn parses_awg_apply_and_release() {
+        let cli = Cli::try_parse_from(["vpn-chain", "awg", "apply"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Awg {
+                command: AwgCommand::Apply
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["vpn-chain", "awg", "release", "--name", "se"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Awg {
+                command: AwgCommand::Release { name: Some(name) }
+            } if name == "se"
+        ));
+    }
+
+    #[test]
+    fn parses_awg_setup_interface() {
+        let cli = Cli::try_parse_from(["vpn-chain", "awg-setup", "awg-in"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::AwgSetup { ref iface } if iface == "awg-in"
         ));
     }
 }

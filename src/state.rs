@@ -11,6 +11,10 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Минимальный fwmark выхода: младшие марки заняты tproxy и служебными
+/// таблицами (таблица tproxy — 100, то есть 0x64, ниже этого порога).
+pub const FWMARK_BASE: u32 = 0x100;
+
 /// Полное состояние цепочки.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -32,9 +36,30 @@ pub struct Entrance {
     /// Домен входа; он же serverName Reality self-steal.
     pub domain: String,
     pub reality: RealityInbound,
+    /// Параметры AWG-входа (UDP/443). Не заданы, пока состояние не
+    /// сконфигурировано под userspace AmneziaWG; при наличии пользователей
+    /// параметры обязательны.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awg: Option<AwgInbound>,
     /// IP RU-егресса. В v1 не задан — используется адрес входа.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ru_egress_ip: Option<IpAddr>,
+}
+
+/// Параметры AWG-входа (AmneziaWG 3.1, userspace `amneziawg-go`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwgInbound {
+    /// Приватный ключ серверного интерфейса входа.
+    pub private_key: String,
+    /// UDP-порт входа (наружу открыт 443/udp).
+    pub listen_port: u16,
+    /// Подсеть пиров; адреса пользователей должны в неё входить.
+    pub subnet: IpNet,
+    /// MTU интерфейса; в `awg setconf` не передаётся.
+    pub mtu: u16,
+    /// Параметры обфускации 3.1 байт-в-байт, например Jc/Jmin/S1/H1.
+    #[serde(default)]
+    pub obfuscation: BTreeMap<String, String>,
 }
 
 /// Параметры Reality-инбаунда (self-steal).
@@ -59,6 +84,8 @@ pub struct User {
     pub reality_uuid: String,
     /// Identity на AWG-входе (публичный ключ пира).
     pub awg_public_key: String,
+    /// IP-адрес пира на AWG-входе (в подсети [`AwgInbound::subnet`]).
+    pub awg_address: IpAddr,
 }
 
 /// Зарубежный выход с независимыми путями.
@@ -66,8 +93,8 @@ pub struct User {
 pub struct Exit {
     pub name: String,
     /// Уникальный fwmark для маршрутизации AWG-пути. Нумерация выходов — с
-    /// 0x100; марки 1-2 зарезервированы под tproxy (совпадение с маркой tproxy
-    /// даёт петлю маршрутизации).
+    /// [`FWMARK_BASE`] (0x100); младшие марки заняты tproxy и служебными
+    /// таблицами (совпадение с таблицей tproxy 100 даёт петлю маршрутизации).
     pub fwmark: u32,
     /// Принудительный протокол или автоматический перебор.
     pub force: ForceMode,
@@ -201,15 +228,36 @@ pub enum StateError {
     EmptyUserAwgPublicKey(String),
     #[error("AWG public key `{0}` уже используется")]
     DuplicateUserAwgPublicKey(String),
+    #[error("AWG-адрес пира {0} уже используется")]
+    DuplicateUserAwgAddress(IpAddr),
+    #[error("AWG-адрес пира {peer} пользователя `{user}` вне подсети входа {subnet}")]
+    UserAwgAddressOutsideSubnet {
+        user: String,
+        peer: IpAddr,
+        subnet: IpNet,
+    },
+    #[error("есть пользователи, но параметры AWG-входа не заданы")]
+    MissingAwgInbound,
+
+    #[error("AWG-вход: приватный ключ не задан")]
+    EmptyAwgPrivateKey,
+    #[error("AWG-вход: listen-порт не задан")]
+    ZeroAwgListenPort,
+    #[error("AWG-вход: MTU не задан")]
+    ZeroAwgMtu,
+    #[error("AWG-вход: параметр обфускации `{key}` имеет пустой ключ или значение")]
+    InvalidAwgObfuscation { key: String },
+    #[error("AWG-вход: IPv6-подсеть {0} не поддерживается в v1")]
+    AwgSubnetIpv6Unsupported(IpNet),
+    #[error("AWG-вход: подсеть {0} не содержит хостов (вырожденный префикс)")]
+    AwgSubnetWithoutHosts(IpNet),
 
     #[error("имя выхода не может быть пустым")]
     EmptyExitName,
     #[error("выход с именем `{0}` уже существует")]
     DuplicateExitName(String),
-    #[error("fwmark выхода `{0}` не может быть 0")]
-    ZeroFwmark(String),
-    #[error("fwmark {0} зарезервирован: марки 1-2 заняты tproxy")]
-    ReservedFwmark(u32),
+    #[error("fwmark {0} ниже 0x100: младшие марки заняты tproxy и служебными таблицами")]
+    FwmarkBelowBase(u32),
     #[error("fwmark {0} уже занят другим выходом")]
     DuplicateFwmark(u32),
     #[error("выход `{0}` не содержит ни одного пути")]
@@ -273,11 +321,19 @@ impl State {
         if self.entrance.reality.short_ids.is_empty() {
             return Err(StateError::EmptyRealityShortIds);
         }
+        if let Some(awg) = &self.entrance.awg {
+            awg.validate()?;
+        }
+        // Пользователь без AWG-входа не имеет пира: состояние неполно.
+        if !self.users.is_empty() && self.entrance.awg.is_none() {
+            return Err(StateError::MissingAwgInbound);
+        }
 
         let mut user_names = HashSet::new();
         let mut user_ids = HashSet::new();
         let mut reality_uuids = HashSet::new();
         let mut awg_keys = HashSet::new();
+        let mut awg_addresses = HashSet::new();
         for user in &self.users {
             if user.name.trim().is_empty() {
                 return Err(StateError::EmptyUserName);
@@ -303,6 +359,18 @@ impl State {
                 return Err(StateError::DuplicateUserAwgPublicKey(
                     user.awg_public_key.clone(),
                 ));
+            }
+            if !awg_addresses.insert(user.awg_address) {
+                return Err(StateError::DuplicateUserAwgAddress(user.awg_address));
+            }
+            if let Some(awg) = &self.entrance.awg {
+                if !awg.subnet.contains(&user.awg_address) {
+                    return Err(StateError::UserAwgAddressOutsideSubnet {
+                        user: user.name.clone(),
+                        peer: user.awg_address,
+                        subnet: awg.subnet,
+                    });
+                }
             }
         }
 
@@ -414,18 +482,45 @@ impl State {
     }
 }
 
+impl AwgInbound {
+    fn validate(&self) -> Result<(), StateError> {
+        if self.private_key.trim().is_empty() {
+            return Err(StateError::EmptyAwgPrivateKey);
+        }
+        if self.listen_port == 0 {
+            return Err(StateError::ZeroAwgListenPort);
+        }
+        if self.mtu == 0 {
+            return Err(StateError::ZeroAwgMtu);
+        }
+        // v1: userspace AWG-вход работает только с IPv4-подсетью.
+        if self.subnet.addr().is_ipv6() {
+            return Err(StateError::AwgSubnetIpv6Unsupported(self.subnet));
+        }
+        // /32 не оставляет адреса для интерфейса входа (network + 1).
+        if self.subnet.prefix_len() >= self.subnet.max_prefix_len()
+            || self.subnet.hosts().next().is_none()
+        {
+            return Err(StateError::AwgSubnetWithoutHosts(self.subnet));
+        }
+        for (key, value) in &self.obfuscation {
+            if key.trim().is_empty() || value.trim().is_empty() {
+                return Err(StateError::InvalidAwgObfuscation { key: key.clone() });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Exit {
     fn validate(&self) -> Result<(), StateError> {
         if self.name.trim().is_empty() {
             return Err(StateError::EmptyExitName);
         }
-        if self.fwmark == 0 {
-            return Err(StateError::ZeroFwmark(self.name.clone()));
-        }
-        // Марка tproxy (1) и соседняя служебная (2) не должны совпадать с
-        // fwmark выхода: ip rule fwmark -> local route иначе даёт петлю.
-        if (1..=2).contains(&self.fwmark) {
-            return Err(StateError::ReservedFwmark(self.fwmark));
+        // Марки ниже 0x100 заняты tproxy и служебными таблицами: ip rule
+        // fwmark -> чужая таблица иначе даёт петлю или сносит local-маршрут.
+        if self.fwmark < FWMARK_BASE {
+            return Err(StateError::FwmarkBelowBase(self.fwmark));
         }
         if self.reality.is_none() && self.xhttp.is_none() && self.awg.is_none() {
             return Err(StateError::ExitWithoutPaths(self.name.clone()));
@@ -587,6 +682,20 @@ mod tests {
         }
     }
 
+    fn awg_inbound() -> AwgInbound {
+        AwgInbound {
+            private_key: "entrance-awg-private-key".to_string(),
+            listen_port: 443,
+            subnet: "10.9.0.0/24".parse().unwrap(),
+            mtu: 1280,
+            obfuscation: BTreeMap::from([
+                ("Jc".to_string(), "4".to_string()),
+                ("Jmin".to_string(), "10".to_string()),
+                ("S1".to_string(), "64".to_string()),
+            ]),
+        }
+    }
+
     fn sample_state() -> State {
         State {
             entrance: Entrance {
@@ -596,6 +705,7 @@ mod tests {
                     short_ids: vec!["ab12".to_string()],
                     dest: "127.0.0.1:8443".to_string(),
                 },
+                awg: Some(awg_inbound()),
                 ru_egress_ip: None,
             },
             users: vec![User {
@@ -603,8 +713,9 @@ mod tests {
                 name: "alice".to_string(),
                 reality_uuid: "uuid-alice".to_string(),
                 awg_public_key: "awg-alice".to_string(),
+                awg_address: "10.9.0.2".parse().unwrap(),
             }],
-            exits: vec![sample_exit("se", 101)],
+            exits: vec![sample_exit("se", FWMARK_BASE)],
             pins: vec![Pin {
                 domain: "example.com".to_string(),
                 exit: "se".to_string(),
@@ -618,6 +729,118 @@ mod tests {
             },
             default_route: DefaultRoute::Balancer,
         }
+    }
+
+    #[test]
+    fn awg_entrance_and_peer_address_serde_round_trip() {
+        let state = sample_state();
+        let json = state.to_json().unwrap();
+        assert!(json.contains("\"awg\""));
+        assert!(json.contains("\"awg_address\""));
+        assert_eq!(State::from_json(&json).unwrap(), state);
+    }
+
+    #[test]
+    fn state_without_awg_entrance_deserializes() {
+        let mut state = sample_state();
+        state.entrance.awg = None;
+        state.users.clear();
+        let json = state.to_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(value["entrance"].get("awg").is_none());
+        assert_eq!(State::from_json(&json).unwrap(), state);
+    }
+
+    #[test]
+    fn duplicate_user_awg_address_rejected() {
+        let mut state = sample_state();
+        state.users.push(User {
+            id: 2,
+            name: "bob".to_string(),
+            reality_uuid: "uuid-bob".to_string(),
+            awg_public_key: "awg-bob".to_string(),
+            awg_address: "10.9.0.2".parse().unwrap(),
+        });
+        assert_eq!(
+            state.validate().unwrap_err(),
+            StateError::DuplicateUserAwgAddress("10.9.0.2".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn user_awg_address_outside_entrance_subnet_rejected() {
+        let mut state = sample_state();
+        state.users[0].awg_address = "10.10.0.2".parse().unwrap();
+        assert_eq!(
+            state.validate().unwrap_err(),
+            StateError::UserAwgAddressOutsideSubnet {
+                user: "alice".to_string(),
+                peer: "10.10.0.2".parse().unwrap(),
+                subnet: "10.9.0.0/24".parse().unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn users_without_awg_entrance_rejected() {
+        let mut state = sample_state();
+        state.entrance.awg = None;
+        assert_eq!(state.validate().unwrap_err(), StateError::MissingAwgInbound);
+    }
+
+    #[test]
+    fn invalid_awg_entrance_parameters_rejected() {
+        let mut state = sample_state();
+        state.entrance.awg.as_mut().unwrap().private_key.clear();
+        assert_eq!(
+            state.validate().unwrap_err(),
+            StateError::EmptyAwgPrivateKey
+        );
+
+        let mut state = sample_state();
+        state.entrance.awg.as_mut().unwrap().listen_port = 0;
+        assert_eq!(state.validate().unwrap_err(), StateError::ZeroAwgListenPort);
+
+        let mut state = sample_state();
+        state.entrance.awg.as_mut().unwrap().mtu = 0;
+        assert_eq!(state.validate().unwrap_err(), StateError::ZeroAwgMtu);
+
+        let mut state = sample_state();
+        state
+            .entrance
+            .awg
+            .as_mut()
+            .unwrap()
+            .obfuscation
+            .insert("Jc".to_string(), String::new());
+        assert_eq!(
+            state.validate().unwrap_err(),
+            StateError::InvalidAwgObfuscation {
+                key: "Jc".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn ipv6_awg_subnet_rejected() {
+        let mut state = sample_state();
+        state.entrance.awg.as_mut().unwrap().subnet = "fd00::/64".parse().unwrap();
+        state.users[0].awg_address = "fd00::2".parse().unwrap();
+        assert_eq!(
+            state.validate().unwrap_err(),
+            StateError::AwgSubnetIpv6Unsupported("fd00::/64".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn awg_subnet_without_hosts_rejected() {
+        let mut state = sample_state();
+        state.entrance.awg.as_mut().unwrap().subnet = "10.9.0.2/32".parse().unwrap();
+        state.users[0].awg_address = "10.9.0.2".parse().unwrap();
+        assert_eq!(
+            state.validate().unwrap_err(),
+            StateError::AwgSubnetWithoutHosts("10.9.0.2/32".parse().unwrap())
+        );
     }
 
     #[test]
@@ -646,7 +869,7 @@ mod tests {
     fn duplicate_exit_name_rejected_without_mutation() {
         let mut state = sample_state();
         let before = state.clone();
-        let error = state.add_exit(sample_exit("se", 202)).unwrap_err();
+        let error = state.add_exit(sample_exit("se", 0x200)).unwrap_err();
         assert_eq!(error, StateError::DuplicateExitName("se".to_string()));
         assert_eq!(state, before);
     }
@@ -655,29 +878,29 @@ mod tests {
     fn duplicate_fwmark_rejected_without_mutation() {
         let mut state = sample_state();
         let before = state.clone();
-        let error = state.add_exit(sample_exit("nl", 101)).unwrap_err();
-        assert_eq!(error, StateError::DuplicateFwmark(101));
+        let error = state.add_exit(sample_exit("nl", FWMARK_BASE)).unwrap_err();
+        assert_eq!(error, StateError::DuplicateFwmark(FWMARK_BASE));
         assert_eq!(state, before);
     }
 
     #[test]
-    fn zero_fwmark_rejected_without_mutation() {
-        let mut state = sample_state();
-        let before = state.clone();
-        let error = state.add_exit(sample_exit("nl", 0)).unwrap_err();
-        assert_eq!(error, StateError::ZeroFwmark("nl".to_string()));
-        assert_eq!(state, before);
-    }
-
-    #[test]
-    fn reserved_tproxy_fwmark_rejected_without_mutation() {
-        for mark in [1, 2] {
+    fn fwmark_below_base_rejected_without_mutation() {
+        // 100 — десятичное, совпадает с таблицей tproxy 100 (0x64 < 0x100).
+        for mark in [0, 1, 2, 100, FWMARK_BASE - 1] {
             let mut state = sample_state();
             let before = state.clone();
             let error = state.add_exit(sample_exit("nl", mark)).unwrap_err();
-            assert_eq!(error, StateError::ReservedFwmark(mark));
+            assert_eq!(error, StateError::FwmarkBelowBase(mark));
             assert_eq!(state, before);
         }
+    }
+
+    #[test]
+    fn fwmark_at_base_accepted() {
+        let mut state = sample_state();
+        state.exits.clear();
+        state.add_exit(sample_exit("se", FWMARK_BASE)).unwrap();
+        assert_eq!(state.exits[0].fwmark, FWMARK_BASE);
     }
 
     #[test]
@@ -735,7 +958,7 @@ mod tests {
     #[test]
     fn add_and_remove_exit() {
         let mut state = sample_state();
-        state.add_exit(sample_exit("nl", 102)).unwrap();
+        state.add_exit(sample_exit("nl", FWMARK_BASE + 1)).unwrap();
         assert_eq!(state.exits.len(), 2);
         let removed = state.remove_exit("nl").unwrap();
         assert_eq!(removed.name, "nl");
@@ -745,7 +968,7 @@ mod tests {
     #[test]
     fn add_and_remove_pin() {
         let mut state = sample_state();
-        state.add_exit(sample_exit("nl", 102)).unwrap();
+        state.add_exit(sample_exit("nl", FWMARK_BASE + 1)).unwrap();
         state
             .add_pin(Pin {
                 domain: "blocked.example".to_string(),
@@ -760,7 +983,7 @@ mod tests {
 
     #[test]
     fn force_mode_requires_matching_path() {
-        let mut exit = sample_exit("nl", 102);
+        let mut exit = sample_exit("nl", FWMARK_BASE + 1);
         exit.reality = None;
         exit.force = ForceMode::Reality;
         let mut state = sample_state();
@@ -778,7 +1001,7 @@ mod tests {
 
     #[test]
     fn exit_without_paths_rejected() {
-        let mut exit = sample_exit("nl", 102);
+        let mut exit = sample_exit("nl", FWMARK_BASE + 1);
         exit.reality = None;
         exit.xhttp = None;
         exit.awg = None;
@@ -791,7 +1014,7 @@ mod tests {
 
     #[test]
     fn invalid_path_parameters_rejected() {
-        let mut exit = sample_exit("nl", 102);
+        let mut exit = sample_exit("nl", FWMARK_BASE + 1);
         exit.reality.as_mut().unwrap().uuid.clear();
         let mut state = sample_state();
         let before = state.clone();
@@ -814,6 +1037,7 @@ mod tests {
             name: "alice".to_string(),
             reality_uuid: "uuid-bob".to_string(),
             awg_public_key: "awg-bob".to_string(),
+            awg_address: "10.9.0.3".parse().unwrap(),
         });
         assert_eq!(
             state.validate().unwrap_err(),
@@ -829,6 +1053,7 @@ mod tests {
             name: "bob".to_string(),
             reality_uuid: "uuid-alice".to_string(),
             awg_public_key: "awg-bob".to_string(),
+            awg_address: "10.9.0.3".parse().unwrap(),
         });
         assert_eq!(
             state.validate().unwrap_err(),

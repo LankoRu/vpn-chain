@@ -164,6 +164,7 @@ fn sample_state() -> State {
                 short_ids: vec![String::new()],
                 dest: "127.0.0.1:8443".to_string(),
             },
+            awg: None,
             ru_egress_ip: None,
         },
         users: Vec::new(),

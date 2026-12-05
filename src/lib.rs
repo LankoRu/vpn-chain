@@ -1,6 +1,8 @@
 //! Ядро vpn-chain: единый источник правды и генератор xray-конфига.
 
 pub mod apply;
+pub mod awg;
+pub mod awg_apply;
 pub mod cli;
 pub mod lists;
 pub mod parsers;
@@ -11,9 +13,14 @@ pub use apply::{
     apply, ApplyError, ApplyOutcome, ConfigValidator, ServiceRestarter, SystemctlRestarter,
     XrayTestValidator,
 };
+pub use awg::{entrance_setconf, exit_config, exit_setconf, strip_for_setconf, AwgConfigError};
+pub use awg_apply::{
+    apply_awg, entrance_nft_rules, release_awg, setup_awg_interface, AwgApplyError, CommandOutput,
+    CommandRunner, SystemCommandRunner, ENTRANCE_IFACE,
+};
 pub use cli::{
-    run, Cli, Command, ExitCommand, ForceArg, RestarterProvider, SystemRestarterProvider,
-    SystemValidatorProvider, ValidatorProvider,
+    run, run_with_runner, AwgCommand, Cli, Command, ExitCommand, ForceArg, RestarterProvider,
+    SystemRestarterProvider, SystemValidatorProvider, ValidatorProvider,
 };
 pub use lists::{
     default_sources, download_lists, meta_path, parse_cidr_list, parse_domain_list, refresh_lists,
@@ -27,6 +34,6 @@ pub use parsers::{
 };
 pub use render::{render, render_value, Lists, RenderError};
 pub use state::{
-    AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Pin, Probes, RealityInbound, RealityPath,
-    State, StateError, User, XhttpPath,
+    AwgInbound, AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Pin, Probes, RealityInbound,
+    RealityPath, State, StateError, User, XhttpPath,
 };
