@@ -1,0 +1,1 @@
+vless://22222222-2222-2222-2222-222222222222@exit.example.net:8443?type=xhttp&security=tls&sni=cdn.example.com&fp=chrome&path=%2Fxhttp&mode=auto&host=cdn.example.com#xhttp

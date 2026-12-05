@@ -1,0 +1,89 @@
+# xray-rendering Specification
+
+## Purpose
+
+Детерминированная генерация xray-конфига из состояния и списков: инбаунды
+двух входов, outbound'ы путей выхода, балансировка, пробы, порядок роутинга,
+блок QUIC, DNS и RU-егресс со второго IP.
+
+## Requirements
+
+### Requirement: Детерминированный рендер
+
+Рендер SHALL быть детерминированным: одинаковые состояние и списки SHALL
+давать идентичный xray-конфиг. Рендер SHALL NOT обращаться к сети.
+
+#### Scenario: Повторный рендер идентичен
+
+- **WHEN** рендер выполняется дважды с одинаковыми состоянием и списками
+- **THEN** результаты побайтово идентичны
+
+### Requirement: Инбаунды двух входов
+
+Конфиг SHALL содержать reality-инбаунд (TCP/443, self-steal: dest на локальный
+сайт-прикрытие, serverNames = [домен]) и dokodemo-door инбаунд с tproxy для
+перехвата трафика AWG-подсети (sniffing tls/http/quic, followRedirect: true).
+Оба инбаунда SHALL использовать общий роутинг. Дополнительно SHALL рендериться
+тестовые SOCKS на каждый путь (127.0.0.1) и API/stats.
+
+#### Scenario: Оба входа в конфиге
+
+- **WHEN** выполняется рендер
+- **THEN** в конфиге есть reality-инбаунд и dokodemo-door tproxy-инбаунд с followRedirect: true, общие правила роутинга
+
+### Requirement: Порядок роутинга
+
+Правила SHALL идти в порядке: private → direct; пины → balancer закреплённого
+выхода; RU (geosite:category-ru, domain:ru/su/xn--p1ai, geoip:ru, список
+outside) → freedom (RU-егресс); заблокированные (списки antifilter/inside,
+кастомные blocked) → bal-auto; кастомные direct → direct; далее маршрут по
+умолчанию. Порядок SHALL быть именно таким (пины и RU выше списков).
+
+#### Scenario: RU-домен уходит напрямую раньше списков
+
+- **WHEN** запрос идёт на RU-домен, присутствующий и в списке заблокированных
+- **THEN** правило RU (direct) срабатывает раньше правила списков
+
+### Requirement: Балансировка путей
+
+Для каждого выхода SHALL рендериться balancer leastPing по его путям с
+fallbackTag; глобальный bal-auto SHALL объединять пути всех выходов с
+fallback на direct. Пути выхода SHALL включать reality, xhttp и awg
+(freedom + sockopt.mark) по наличию.
+
+#### Scenario: Глобальный balancer с fallback
+
+- **WHEN** все пути всех выходов недоступны
+- **THEN** bal-auto использует fallback на direct
+
+### Requirement: Проба наблюдателя
+
+Конфиг SHALL содержать burstObservatory с GET-пробой, дочитывающей тело
+(по умолчанию 64 КБ), и параметрами interval/sampling/timeout из состояния.
+Проба SHALL применяться ко всем путям, включая awg (freedom+mark).
+
+#### Scenario: Проба покрывает awg-путь
+
+- **WHEN** у выхода есть awg-путь
+- **THEN** он включён в subject_selector наблюдателя наравне с reality/xhttp
+
+### Requirement: Блок QUIC с AWG-входа
+
+Конфиг SHALL содержать правило, блокирующее QUIC (udp/443) с AWG-инбаунда
+(dokodemo-door), чтобы UDP не уходил через XHTTP-outbound.
+
+#### Scenario: QUIC с AWG-входа блокируется
+
+- **WHEN** с AWG-инбаунда идёт запрос udp/443
+- **THEN** правило блокирует его (откат клиента на TCP+TLS)
+
+### Requirement: DNS и RU-егресс
+
+DNS-модуль SHALL резолвить через RU-резолвер; DNS AWG-пиров SHALL
+перехватываться. При заданном ru_egress_ip outbound freedom для RU-трафика
+SHALL использовать sendThrough = ru_egress_ip.
+
+#### Scenario: RU-егресс со второго IP
+
+- **WHEN** в состоянии задан ru_egress_ip и запрос идёт на RU-сайт
+- **THEN** outbound freedom использует sendThrough = ru_egress_ip

@@ -1,0 +1,490 @@
+//! CLI vpn-chain: подкоманды управления состоянием и применения конфига.
+//!
+//! Команды работают поверх готового ядра: [`crate::state`] — модель состояния,
+//! [`crate::parsers`] — разбор ссылок и конфигов, [`crate::render`] — рендер
+//! xray-конфига, [`crate::apply`] — конвейер применения (рендер → temp →
+//! валидация → атомарная замена → рестарт).
+//!
+//! Файловые операции (загрузка/сохранение `state.json`) и порты валидации
+//! (валидатор конфига, рестартер сервиса) вынесены наружу, чтобы тесты работали
+//! на временном состоянии и с mock-объектами.
+
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::apply::{apply, ApplyOutcome, ConfigValidator, ServiceRestarter};
+use crate::parsers::{parse_awg_conf, parse_vless, parse_vpn_link, VlessPath};
+use crate::render::Lists;
+use crate::state::{DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, State};
+
+/// Минимальный fwmark для выхода: ниже заняты марки tproxy (1-2).
+const FWMARK_BASE: u32 = 0x100;
+
+/// Управление цепочкой прокси vpn-chain.
+#[derive(Debug, Parser)]
+#[command(name = "vpn-chain", version, about)]
+pub struct Cli {
+    /// Путь к файлу состояния `state.json`.
+    #[arg(long, global = true, default_value = "state.json")]
+    pub state: PathBuf,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Подкоманды vpn-chain.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Создать начальный state.json.
+    Init {
+        /// Домен входа (он же serverName Reality self-steal).
+        #[arg(long)]
+        domain: String,
+        /// Приватный ключ Reality-входа.
+        #[arg(long)]
+        private_key: String,
+        /// Локальный сайт-прикрытие для Reality self-steal.
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        dest: String,
+        /// IP RU-егресса; в v1 не задан — используется адрес входа.
+        #[arg(long)]
+        ru_egress_ip: Option<IpAddr>,
+        /// Перезаписать существующий файл состояния.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Отрендерить xray-конфиг из состояния и применить его.
+    Render {
+        /// Путь целевого xray-конфига.
+        #[arg(long)]
+        config: PathBuf,
+        /// Имя systemd-юнита для рестарта.
+        #[arg(long)]
+        unit: String,
+        /// Путь к бинарю xray для `xray run -test`.
+        #[arg(long, default_value = "xray")]
+        xray: PathBuf,
+        /// Файл со списками доменов и подсетей (JSON).
+        #[arg(long)]
+        lists: Option<PathBuf>,
+    },
+    /// Операции с выходами.
+    Exit {
+        #[command(subcommand)]
+        command: ExitCommand,
+    },
+}
+
+/// Операции с выходами.
+#[derive(Debug, Subcommand)]
+pub enum ExitCommand {
+    /// Добавить выход.
+    Add {
+        /// Короткое имя выхода, например `se`.
+        name: String,
+        /// fwmark выхода; по умолчанию — следующий свободный от 0x100.
+        #[arg(long)]
+        fwmark: Option<u32>,
+        /// Принудительный протокол вместо перебора.
+        #[arg(long, value_enum, default_value_t = ForceArg::Auto)]
+        force: ForceArg,
+        /// Ссылка `vless://` (Reality или XHTTP).
+        #[arg(long)]
+        vless: Option<String>,
+        /// Ссылка `vpn://` или путь к конфигу AmneziaWG.
+        #[arg(long)]
+        awg: Option<String>,
+    },
+    /// Удалить выход.
+    Remove { name: String },
+    /// Показать список выходов.
+    List,
+    /// Показать выход.
+    Show { name: String },
+}
+
+/// Режим выбора протокола выхода в CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ForceArg {
+    /// Перебор всех доступных путей.
+    Auto,
+    /// Только VLESS+Reality.
+    Reality,
+    /// Только VLESS+XHTTP.
+    Xhttp,
+    /// Только AmneziaWG.
+    Awg,
+}
+
+impl From<ForceArg> for ForceMode {
+    fn from(value: ForceArg) -> Self {
+        match value {
+            ForceArg::Auto => ForceMode::Auto,
+            ForceArg::Reality => ForceMode::Reality,
+            ForceArg::Xhttp => ForceMode::Xhttp,
+            ForceArg::Awg => ForceMode::Awg,
+        }
+    }
+}
+
+/// Фабрика валидатора конфига: позволяет подменить проверку в тестах.
+pub trait ValidatorProvider {
+    /// Создаёт валидатор для указанного бинаря xray.
+    fn validator(&self, binary: &Path) -> Box<dyn ConfigValidator>;
+}
+
+/// Фабрика рестартера сервиса: позволяет подменить рестарт в тестах.
+pub trait RestarterProvider {
+    /// Создаёт рестартер для указанного systemd-юнита.
+    fn restarter(&self, unit: &str) -> Box<dyn ServiceRestarter>;
+}
+
+/// Боевая фабрика: `xray run -test`.
+#[derive(Debug, Clone, Copy)]
+pub struct SystemValidatorProvider;
+
+impl ValidatorProvider for SystemValidatorProvider {
+    fn validator(&self, binary: &Path) -> Box<dyn ConfigValidator> {
+        Box::new(crate::apply::XrayTestValidator {
+            binary: binary.to_path_buf(),
+        })
+    }
+}
+
+/// Боевая фабрика: `systemctl restart <unit>`.
+#[derive(Debug, Clone, Copy)]
+pub struct SystemRestarterProvider;
+
+impl RestarterProvider for SystemRestarterProvider {
+    fn restarter(&self, unit: &str) -> Box<dyn ServiceRestarter> {
+        Box::new(crate::apply::SystemctlRestarter {
+            unit: unit.to_string(),
+        })
+    }
+}
+
+/// Выполняет разобранную команду CLI.
+///
+/// Фабрики валидатора и рестартера передаются снаружи: боевые — из `main`,
+/// mock-объекты — из тестов.
+pub fn run(
+    cli: Cli,
+    validators: &dyn ValidatorProvider,
+    restarters: &dyn RestarterProvider,
+) -> Result<()> {
+    let state_path = cli.state.clone();
+    match cli.command {
+        Command::Init {
+            domain,
+            private_key,
+            dest,
+            ru_egress_ip,
+            force,
+        } => cmd_init(&state_path, domain, private_key, dest, ru_egress_ip, force),
+        Command::Render {
+            config,
+            unit,
+            xray,
+            lists,
+        } => cmd_render(
+            &state_path,
+            &config,
+            &unit,
+            &xray,
+            lists.as_deref(),
+            validators,
+            restarters,
+        ),
+        Command::Exit { command } => cmd_exit(&state_path, command),
+    }
+}
+
+fn cmd_init(
+    state_path: &Path,
+    domain: String,
+    private_key: String,
+    dest: String,
+    ru_egress_ip: Option<IpAddr>,
+    force: bool,
+) -> Result<()> {
+    if state_path.exists() && !force {
+        bail!(
+            "файл состояния `{}` уже существует (перезаписать: --force)",
+            state_path.display()
+        );
+    }
+    let state = State {
+        entrance: Entrance {
+            domain,
+            reality: RealityInbound {
+                private_key,
+                // Xray требует непустой shortIds; пустая строка — допустимый
+                // shortId по умолчанию (клиент подключается без sid).
+                short_ids: vec![String::new()],
+                dest,
+            },
+            ru_egress_ip,
+        },
+        users: Vec::new(),
+        exits: Vec::new(),
+        pins: Vec::new(),
+        custom_direct: Vec::new(),
+        custom_blocked: Vec::new(),
+        probes: Probes {
+            interval: "30s".to_string(),
+            sampling: 5,
+            timeout: "10s".to_string(),
+        },
+        default_route: DefaultRoute::Balancer,
+    };
+    state
+        .validate()
+        .context("начальное состояние не прошло валидацию")?;
+    save_state(state_path, &state)?;
+    println!("состояние записано: {}", state_path.display());
+    Ok(())
+}
+
+fn cmd_render(
+    state_path: &Path,
+    config: &Path,
+    unit: &str,
+    xray: &Path,
+    lists_path: Option<&Path>,
+    validators: &dyn ValidatorProvider,
+    restarters: &dyn RestarterProvider,
+) -> Result<()> {
+    let state = load_state(state_path)?;
+    let lists = load_lists(lists_path)?;
+    let validator = validators.validator(xray);
+    let restarter = restarters.restarter(unit);
+    let outcome = apply(&state, &lists, config, &*validator, &*restarter)
+        .with_context(|| format!("применение конфига `{}`", config.display()))?;
+    println!(
+        "{}",
+        match outcome {
+            ApplyOutcome::Applied => format!("конфиг применён: {}", config.display()),
+            ApplyOutcome::Unchanged => format!("конфиг не изменился: {}", config.display()),
+        }
+    );
+    Ok(())
+}
+
+fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
+    match command {
+        ExitCommand::Add {
+            name,
+            fwmark,
+            force,
+            vless,
+            awg,
+        } => {
+            let mut state = load_state(state_path)?;
+            let exit = build_exit(
+                &name,
+                fwmark,
+                force,
+                vless.as_deref(),
+                awg.as_deref(),
+                &state,
+            )?;
+            state
+                .add_exit(exit)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            println!("выход добавлен: {name}");
+            Ok(())
+        }
+        ExitCommand::Remove { name } => {
+            let mut state = load_state(state_path)?;
+            let removed = state
+                .remove_exit(&name)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            println!("выход удалён: {}", removed.name);
+            Ok(())
+        }
+        ExitCommand::List => {
+            let state = load_state(state_path)?;
+            for exit in &state.exits {
+                println!("{}\t{}\t{}", exit.name, exit.fwmark, describe_paths(exit));
+            }
+            Ok(())
+        }
+        ExitCommand::Show { name } => {
+            let state = load_state(state_path)?;
+            let exit = state
+                .exits
+                .iter()
+                .find(|exit| exit.name == name)
+                .ok_or_else(|| anyhow::anyhow!("выход `{name}` не найден"))?;
+            let json = serde_json::to_string_pretty(exit)?;
+            println!("{json}");
+            Ok(())
+        }
+    }
+}
+
+/// Собирает выход из ссылок и конфигов.
+fn build_exit(
+    name: &str,
+    fwmark: Option<u32>,
+    force: ForceArg,
+    vless: Option<&str>,
+    awg: Option<&str>,
+    state: &State,
+) -> Result<Exit> {
+    let mut reality = None;
+    let mut xhttp = None;
+    let mut awg_path = None;
+
+    if let Some(link) = vless {
+        match parse_vless(link).context("разбор ссылки vless://")? {
+            VlessPath::Reality(path) => reality = Some(path),
+            VlessPath::Xhttp(path) => xhttp = Some(path),
+        }
+    }
+
+    if let Some(source) = awg {
+        awg_path = Some(parse_awg_source(source).context("разбор конфига AmneziaWG")?);
+    }
+
+    if reality.is_none() && xhttp.is_none() && awg_path.is_none() {
+        bail!("для выхода `{name}` не задан ни один путь (--vless или --awg)");
+    }
+
+    Ok(Exit {
+        name: name.to_string(),
+        fwmark: fwmark.unwrap_or_else(|| next_fwmark(state)),
+        force: force.into(),
+        reality,
+        xhttp,
+        awg: awg_path,
+    })
+}
+
+/// Разбирает AWG-путь из ссылки `vpn://` или из файла конфига.
+fn parse_awg_source(source: &str) -> Result<crate::state::AwgPath> {
+    let trimmed = source.trim();
+    // Схема проверяется по `://`, без побайтового среза: путь с не-ASCII
+    // символами не должен ни паниковать, ни приниматься за ссылку.
+    if trimmed
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("vpn"))
+    {
+        return Ok(parse_vpn_link(trimmed)?);
+    }
+    let text = fs::read_to_string(trimmed)
+        .with_context(|| format!("чтение конфига AmneziaWG `{}`", trimmed))?;
+    Ok(parse_awg_conf(&text)?)
+}
+
+/// Следующий свободный fwmark выхода (нумерация с 0x100).
+fn next_fwmark(state: &State) -> u32 {
+    state
+        .exits
+        .iter()
+        .map(|exit| exit.fwmark)
+        .filter(|mark| *mark >= FWMARK_BASE)
+        .max()
+        .map_or(FWMARK_BASE, |mark| mark + 1)
+}
+
+/// Краткое описание путей выхода для `exit list`.
+fn describe_paths(exit: &Exit) -> String {
+    let mut paths = Vec::new();
+    if exit.reality.is_some() {
+        paths.push("reality");
+    }
+    if exit.xhttp.is_some() {
+        paths.push("xhttp");
+    }
+    if exit.awg.is_some() {
+        paths.push("awg");
+    }
+    paths.join(",")
+}
+
+/// Читает состояние из файла.
+pub fn load_state(path: &Path) -> Result<State> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("чтение состояния `{}`", path.display()))?;
+    State::from_json(&text).with_context(|| format!("разбор состояния `{}`", path.display()))
+}
+
+/// Записывает состояние в файл атомарно: временный файл рядом с целевым (та же
+/// ФС) и `rename`, как в конвейере применения. Частично записанный `state.json`
+/// не остаётся даже при сбое. Каталог создаётся при необходимости.
+pub fn save_state(path: &Path, state: &State) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("создание каталога `{}`", dir.display()))?;
+        }
+    }
+    let json = state.to_json().context("сериализация состояния")?;
+    let temp = crate::apply::temp_path(path);
+    if let Err(error) = fs::write(&temp, json + "\n") {
+        // Не оставляем после сбоя частично записанный временный файл.
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("запись состояния `{}`", temp.display()));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error)
+            .with_context(|| format!("атомарная замена состояния `{}`", path.display()));
+    }
+    Ok(())
+}
+
+/// Читает списки доменов и подсетей из JSON-файла.
+pub fn load_lists(path: Option<&Path>) -> Result<Lists> {
+    let Some(path) = path else {
+        return Ok(Lists::default());
+    };
+    let text =
+        fs::read_to_string(path).with_context(|| format!("чтение списков `{}`", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("разбор списков `{}`", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_awg_source, Cli, Command, ExitCommand};
+    use clap::Parser;
+
+    #[test]
+    fn awg_source_with_non_ascii_path_returns_error_not_panic() {
+        // Многобайтный символ на месте первых шести байт: побайтовый срез
+        // здесь раньше паниковал, теперь должна быть понятная ошибка чтения.
+        let error = parse_awg_source("12345ф.conf").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("чтение конфига AmneziaWG"),
+            "неожиданная ошибка: {error:#}"
+        );
+    }
+
+    #[test]
+    fn parses_exit_list() {
+        let cli = Cli::try_parse_from(["vpn-chain", "exit", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Exit {
+                command: ExitCommand::List
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_exit_remove_with_name() {
+        let cli = Cli::try_parse_from(["vpn-chain", "exit", "remove", "se"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Exit {
+                command: ExitCommand::Remove { name }
+            } if name == "se"
+        ));
+    }
+}

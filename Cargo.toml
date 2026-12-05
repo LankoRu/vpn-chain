@@ -1,0 +1,25 @@
+[package]
+name = "vpn-chain"
+version = "0.1.0"
+edition = "2021"
+description = "Сервис-прокси vpn-chain: состояние, рендер и применение xray-конфига"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[lints.cargo]
+# base64 объявлен для парсеров vpn:// (M1, задача 3.4), serde_json — для state.json.
+unused_dependencies = "allow"

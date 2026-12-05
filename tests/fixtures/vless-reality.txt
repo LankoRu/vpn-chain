@@ -1,0 +1,1 @@
+vless://11111111-1111-1111-1111-111111111111@exit.example.net:443?type=tcp&security=reality&sni=www.example.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab12&flow=xtls-rprx-vision#reality
