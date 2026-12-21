@@ -6,6 +6,7 @@ pub mod awg_apply;
 pub mod cli;
 pub mod lists;
 pub mod parsers;
+pub mod provision;
 pub mod render;
 pub mod state;
 

@@ -38,6 +38,8 @@ fn xhttp_path(host: &str) -> XhttpPath {
         mode: "auto".to_string(),
         host: "cdn.example.com".to_string(),
         fingerprint: "chrome".to_string(),
+        public_key: None,
+        short_id: String::new(),
     }
 }
 

@@ -304,6 +304,104 @@ fn exit_add_from_awg_conf_file() {
 }
 
 #[test]
+fn exit_add_accepts_reality_xhttp_and_awg_together() {
+    let dir = TempDir::new("exit-all-paths");
+    let state = init_state(&dir);
+    let restarts = Arc::new(AtomicUsize::new(0));
+
+    // Форма команды, которую печатает `vpn-chain provision exit`.
+    run_cli(
+        &[
+            "vpn-chain",
+            "--state",
+            state.to_str().unwrap(),
+            "exit",
+            "add",
+            "se",
+            "--fwmark",
+            "256",
+            "--vless",
+            REALITY_LINK,
+            "--vless",
+            XHTTP_LINK,
+            "--awg",
+            VPN_LINK,
+        ],
+        &restarts,
+    )
+    .expect("exit add со всеми путями");
+
+    let decoded = vpn_chain::state::State::from_json(&fs::read_to_string(&state).unwrap()).unwrap();
+    let exit = &decoded.exits[0];
+    assert_eq!(exit.fwmark, 256);
+    assert!(exit.reality.is_some());
+    assert!(exit.xhttp.is_some());
+    assert!(exit.awg.is_some());
+    assert_eq!(
+        exit.reality.as_ref().unwrap().flow.as_deref(),
+        Some("xtls-rprx-vision")
+    );
+}
+
+#[test]
+fn exit_add_rejects_duplicate_reality_links() {
+    let dir = TempDir::new("exit-dup-reality");
+    let state = init_state(&dir);
+    let restarts = Arc::new(AtomicUsize::new(0));
+
+    let error = run_cli(
+        &[
+            "vpn-chain",
+            "--state",
+            state.to_str().unwrap(),
+            "exit",
+            "add",
+            "se",
+            "--vless",
+            REALITY_LINK,
+            "--vless",
+            REALITY_LINK,
+        ],
+        &restarts,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("больше одной Reality"),
+        "ошибка: {error}"
+    );
+}
+
+#[test]
+fn exit_add_xhttp_reality_link_detects_reality_params() {
+    let dir = TempDir::new("exit-xhttp-reality");
+    let state = init_state(&dir);
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let link = "vless://22222222-2222-2222-2222-222222222222@se.example.net:443?encryption=none&security=reality&sni=www.twitch.tv&fp=chrome&pbk=REALITY_PUB&sid=ab12&type=xhttp&path=%2Fvpn-chain-xhttp&mode=auto#vpn-chain-xhttp";
+
+    run_cli(
+        &[
+            "vpn-chain",
+            "--state",
+            state.to_str().unwrap(),
+            "exit",
+            "add",
+            "se",
+            "--vless",
+            link,
+        ],
+        &restarts,
+    )
+    .expect("exit add xhttp reality");
+
+    let decoded = vpn_chain::state::State::from_json(&fs::read_to_string(&state).unwrap()).unwrap();
+    let xhttp = decoded.exits[0].xhttp.as_ref().expect("xhttp путь");
+    assert_eq!(xhttp.public_key.as_deref(), Some("REALITY_PUB"));
+    assert_eq!(xhttp.short_id, "ab12");
+    assert_eq!(xhttp.server_name, "www.twitch.tv");
+    assert_eq!(xhttp.path, "/vpn-chain-xhttp");
+}
+
+#[test]
 fn exit_add_xhttp_link_detects_transport() {
     let dir = TempDir::new("exit-xhttp");
     let state = init_state(&dir);

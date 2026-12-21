@@ -383,18 +383,27 @@ impl VlessLink {
             });
         }
 
-        // XHTTP идёт поверх TLS: отсутствие параметра допустимо, но явный
-        // `security=none` (или любой другой) отклоняется, а не теряется молча.
-        match self.param("security") {
-            None => {}
-            Some(security) if security.eq_ignore_ascii_case("tls") => {}
+        // XHTTP бывает поверх TLS (прежний формат, отсутствие security тоже
+        // допустимо) или поверх Reality (`security=reality`, нужен `pbk`).
+        // Явный `security=none` (или любой другой) отклоняется, а не теряется.
+        let public_key = match self.param("security") {
+            None => None,
+            Some(security) if security.eq_ignore_ascii_case("tls") => None,
+            Some(security) if security.eq_ignore_ascii_case("reality") => {
+                Some(self.require("pbk")?.to_string())
+            }
             Some(security) => {
                 return Err(ParseError::UnsupportedParam {
                     param: "security",
                     value: security.to_string(),
                 });
             }
-        }
+        };
+        let short_id = if public_key.is_some() {
+            self.param("sid").unwrap_or_default().to_string()
+        } else {
+            String::new()
+        };
 
         let path = self.require("path")?.to_string();
         let host = self.param("host").map(str::to_string);
@@ -414,6 +423,8 @@ impl VlessLink {
             mode,
             host,
             fingerprint: self.param("fp").unwrap_or_default().to_string(),
+            public_key,
+            short_id,
         })
     }
 }
@@ -719,6 +730,26 @@ mod tests {
     fn xhttp_without_security_param_is_accepted() {
         let link = XHTTP_LINK.replace("security=tls&", "");
         assert_eq!(parse_vless_xhttp(&link).unwrap().path, "/xhttp");
+    }
+
+    #[test]
+    fn xhttp_with_security_reality_parses_reality_params() {
+        let link = "vless://22222222-2222-2222-2222-222222222222@exit.example.net:443?type=xhttp&security=reality&sni=www.twitch.tv&fp=chrome&pbk=REALITY_PUB&sid=ab12&path=%2Fvpn-chain-xhttp&mode=auto#vpn-chain-xhttp";
+        let path = parse_vless_xhttp(link).expect("xhttp reality");
+        assert_eq!(path.server_name, "www.twitch.tv");
+        assert_eq!(path.public_key.as_deref(), Some("REALITY_PUB"));
+        assert_eq!(path.short_id, "ab12");
+        assert_eq!(path.path, "/vpn-chain-xhttp");
+        assert_eq!(path.mode, "auto");
+    }
+
+    #[test]
+    fn xhttp_reality_without_pbk_returns_error() {
+        let link = "vless://22222222-2222-2222-2222-222222222222@exit.example.net:443?type=xhttp&security=reality&sni=www.twitch.tv&path=%2Fxhttp";
+        assert_eq!(
+            parse_vless_xhttp(link).unwrap_err(),
+            ParseError::MissingParam("pbk")
+        );
     }
 
     #[test]

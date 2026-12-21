@@ -114,6 +114,15 @@ impl CommandRunner for MockRunner {
         }
         Ok(())
     }
+
+    fn spawn_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        _env: &[(&str, &str)],
+    ) -> Result<(), String> {
+        self.spawn(program, args)
+    }
 }
 
 /// Состояние с AWG-входом, пользователем и AWG-выходом.

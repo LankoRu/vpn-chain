@@ -68,6 +68,16 @@ pub trait CommandRunner {
     /// Запускает демон в фоне без ожидания: `amneziawg-go -f` работает
     /// foreground-процессом, `run` заблокировался бы навсегда.
     fn spawn(&self, program: &str, args: &[&str]) -> Result<(), String>;
+
+    /// Запуск демона с дополнительными переменными окружения.
+    /// `amneziawg-go` без `WG_PROCESS_FOREGROUND=1` печатает баннер и выходит,
+    /// поэтому userspace-демон запускается только так.
+    fn spawn_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<(), String>;
 }
 
 /// Ссылка на раннер реализует сам порт — так можно передавать `&dyn CommandRunner`.
@@ -78,6 +88,15 @@ impl<T: CommandRunner + ?Sized> CommandRunner for &T {
 
     fn spawn(&self, program: &str, args: &[&str]) -> Result<(), String> {
         (**self).spawn(program, args)
+    }
+
+    fn spawn_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<(), String> {
+        (**self).spawn_with_env(program, args, env)
     }
 }
 
@@ -98,8 +117,21 @@ impl CommandRunner for SystemCommandRunner {
     }
 
     fn spawn(&self, program: &str, args: &[&str]) -> Result<(), String> {
+        self.spawn_with_env(program, args, &[])
+    }
+
+    fn spawn_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<(), String> {
         // Потоки демона отвязываем от процесса: иначе pipe держал бы родителя.
-        Command::new(program)
+        let mut command = Command::new(program);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -240,10 +272,12 @@ fn wait_link(runner: &dyn CommandRunner, iface: &str) -> Result<(), AwgApplyErro
 /// своя таблица создаётся-удаляется-пересоздаётся целиком, чужие правила
 /// не затрагиваются.
 pub fn entrance_nft_rules(subnet: &IpNet) -> String {
-    let saddr = if subnet.addr().is_ipv4() {
-        "ip saddr"
+    // nft требует явное семейство в tproxy-операторе (`tproxy ip to ...`),
+    // иначе: "conflicting protocols specified: ip vs. unknown".
+    let (saddr, tproxy) = if subnet.addr().is_ipv4() {
+        ("ip saddr", "tproxy ip to :")
     } else {
-        "ip6 saddr"
+        ("ip6 saddr", "tproxy ip6 to :")
     };
     format!(
         "table inet {NFT_TABLE}\n\
@@ -251,10 +285,12 @@ pub fn entrance_nft_rules(subnet: &IpNet) -> String {
          table inet {NFT_TABLE} {{\n\
          \tchain prerouting {{\n\
          \t\ttype filter hook prerouting priority mangle; policy accept;\n\
-         \t\tiifname \"{ENTRANCE_IFACE}\" {saddr} {subnet} meta l4proto {{ tcp, udp }} tproxy to 127.0.0.1:{TPROXY_PORT} meta mark set {TPROXY_MARK}\n\
+         \t\tiifname \"{ENTRANCE_IFACE}\" {saddr} {subnet} meta l4proto {{ tcp, udp }} {tproxy}{TPROXY_PORT} meta mark set {TPROXY_MARK}\n\
          \t}}\n\
          \tchain input {{\n\
          \t\ttype filter hook input priority filter; policy accept;\n\
+         \t\tmeta mark != {TPROXY_MARK} tcp dport {TPROXY_PORT} drop\n\
+         \t\tmeta mark != {TPROXY_MARK} udp dport {TPROXY_PORT} drop\n\
          \t\tmeta mark {TPROXY_MARK} accept\n\
          \t}}\n\
          }}\n"
@@ -461,7 +497,11 @@ fn ensure_interface(
         return Ok(());
     }
     runner
-        .spawn("amneziawg-go", &["-f", iface])
+        .spawn_with_env(
+            "amneziawg-go",
+            &["-f", iface],
+            &[("WG_PROCESS_FOREGROUND", "1")],
+        )
         .map_err(|detail| AwgApplyError::Command {
             command: format!("amneziawg-go -f {iface}"),
             detail,

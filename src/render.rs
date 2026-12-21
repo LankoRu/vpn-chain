@@ -275,6 +275,32 @@ fn reality_outbound(tag: &str, path: &RealityPath) -> Value {
 }
 
 fn xhttp_outbound(tag: &str, path: &XhttpPath) -> Value {
+    let mut stream = json!({
+        "network": "xhttp",
+        "xhttpSettings": {
+            "host": path.host,
+            "path": path.path,
+            "mode": path.mode,
+        },
+    });
+    if let Some(public_key) = &path.public_key {
+        // XHTTP поверх Reality (chain-инбаунды выходов): без сертификата,
+        // сервер проверяется через Reality-ключ и shortId.
+        stream["security"] = json!("reality");
+        stream["realitySettings"] = json!({
+            "serverName": path.server_name,
+            "publicKey": public_key,
+            "shortId": path.short_id,
+            "fingerprint": fingerprint_or_default(&path.fingerprint),
+        });
+    } else {
+        stream["security"] = json!("tls");
+        stream["tlsSettings"] = json!({
+            "serverName": path.server_name,
+            "fingerprint": fingerprint_or_default(&path.fingerprint),
+            "alpn": ["h2"],
+        });
+    }
     json!({
         "tag": tag,
         "protocol": "vless",
@@ -283,20 +309,7 @@ fn xhttp_outbound(tag: &str, path: &XhttpPath) -> Value {
             "port": path.port,
             "users": [{"id": path.uuid, "encryption": "none"}],
         }]},
-        "streamSettings": {
-            "network": "xhttp",
-            "security": "tls",
-            "tlsSettings": {
-                "serverName": path.server_name,
-                "fingerprint": fingerprint_or_default(&path.fingerprint),
-                "alpn": ["h2"],
-            },
-            "xhttpSettings": {
-                "host": path.host,
-                "path": path.path,
-                "mode": path.mode,
-            },
-        },
+        "streamSettings": stream,
     })
 }
 
@@ -356,7 +369,9 @@ fn reality_inbound(state: &State) -> Value {
 fn tproxy_inbound() -> Value {
     json!({
         "tag": TPROXY_INBOUND_TAG,
-        "listen": "127.0.0.1",
+        // TPROXY доставляет пакеты с исходным dst — сокет обязан быть wildcard,
+        // иначе ядро не находит слушателя. Снаружи порт закрыт nft-правилом.
+        "listen": "0.0.0.0",
         "port": TPROXY_PORT,
         "protocol": "dokodemo-door",
         "settings": {"network": "tcp,udp", "followRedirect": true},
@@ -582,6 +597,8 @@ mod tests {
                         mode: "auto".to_string(),
                         host: "cdn.example.com".to_string(),
                         fingerprint: "chrome".to_string(),
+                        public_key: None,
+                        short_id: String::new(),
                     }),
                     awg: Some(AwgPath {
                         endpoint_host: "se.example.net".to_string(),
@@ -611,6 +628,8 @@ mod tests {
                         mode: "auto".to_string(),
                         host: "cdn.example.com".to_string(),
                         fingerprint: String::new(),
+                        public_key: None,
+                        short_id: String::new(),
                     }),
                     awg: None,
                 },
@@ -720,6 +739,33 @@ mod tests {
     }
 
     #[test]
+    fn xhttp_reality_outbound_structure() {
+        let path = XhttpPath {
+            address: "se.example.net".to_string(),
+            port: 443,
+            uuid: "33333333-3333-3333-3333-333333333333".to_string(),
+            server_name: "www.twitch.tv".to_string(),
+            path: "/vpn-chain-xhttp".to_string(),
+            mode: "auto".to_string(),
+            host: "www.twitch.tv".to_string(),
+            fingerprint: "chrome".to_string(),
+            public_key: Some("REALITY_PUB".to_string()),
+            short_id: "ab12".to_string(),
+        };
+        let out = xhttp_outbound("se-xhttp", &path);
+        let stream = &out["streamSettings"];
+        assert_eq!(stream["network"], "xhttp");
+        assert_eq!(stream["security"], "reality");
+        assert!(stream.get("tlsSettings").is_none());
+        assert_eq!(stream["realitySettings"]["serverName"], "www.twitch.tv");
+        assert_eq!(stream["realitySettings"]["publicKey"], "REALITY_PUB");
+        assert_eq!(stream["realitySettings"]["shortId"], "ab12");
+        assert_eq!(stream["realitySettings"]["fingerprint"], "chrome");
+        assert_eq!(stream["xhttpSettings"]["path"], "/vpn-chain-xhttp");
+        assert_eq!(stream["xhttpSettings"]["mode"], "auto");
+    }
+
+    #[test]
     fn empty_fingerprint_defaults_to_chrome() {
         let config = rendered();
         let out = outbound(&config, "nl-xhttp");
@@ -788,7 +834,7 @@ mod tests {
         let config = rendered();
         let inbound = inbound(&config, "awg-tproxy");
         assert_eq!(inbound["protocol"], "dokodemo-door");
-        assert_eq!(inbound["listen"], "127.0.0.1");
+        assert_eq!(inbound["listen"], "0.0.0.0");
         assert_eq!(inbound["settings"]["followRedirect"], true);
         assert_eq!(inbound["settings"]["network"], "tcp,udp");
         assert_eq!(inbound["streamSettings"]["sockopt"]["tproxy"], "tproxy");

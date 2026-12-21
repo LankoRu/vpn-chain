@@ -258,6 +258,15 @@ impl CommandRunner for MockRunner {
         }
         Ok(())
     }
+
+    fn spawn_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        _env: &[(&str, &str)],
+    ) -> Result<(), String> {
+        self.spawn(program, args)
+    }
 }
 
 fn failure(message: &str) -> CommandOutput {
@@ -527,7 +536,8 @@ fn nft_rules_contain_tproxy_and_mandatory_input_accept() {
     let subnet: ipnet::IpNet = "10.9.0.0/24".parse().unwrap();
     let rules = entrance_nft_rules(&subnet);
     assert!(rules.contains("iifname \"awg-in\" ip saddr 10.9.0.0/24"));
-    assert!(rules.contains("meta l4proto { tcp, udp } tproxy to 127.0.0.1:12345 meta mark set 1"));
+    // nft требует явное семейство: без `ip` -> "conflicting protocols specified".
+    assert!(rules.contains("meta l4proto { tcp, udp } tproxy ip to :12345 meta mark set 1"));
     // Обязательный input accept: без него TPROXY dport != 443 дропаются (#7396).
     assert!(rules.contains("chain input"));
     assert!(rules.contains("meta mark 1 accept"));

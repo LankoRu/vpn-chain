@@ -95,6 +95,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ExitCommand,
     },
+    /// Провижининг выхода: chain-инбаунды, AWG-пир, nginx, применение.
+    Provision {
+        #[command(subcommand)]
+        command: ProvisionCommand,
+    },
     /// Операции с AWG-интерфейсами (userspace amneziawg-go).
     Awg {
         #[command(subcommand)]
@@ -105,6 +110,29 @@ pub enum Command {
     AwgSetup {
         /// Имя интерфейса: `awg-in` (вход) или `awg-<выход>`.
         iface: String,
+    },
+}
+
+/// Операции провижининга выхода.
+#[derive(Debug, Subcommand)]
+pub enum ProvisionCommand {
+    /// Провести провижининг и напечатать реквизиты для `exit add`.
+    Exit {
+        /// SSH-хост выхода (user@host или host из ~/.ssh/config).
+        #[arg(long)]
+        host: String,
+        /// Имя выхода для команды `exit add`.
+        #[arg(long, default_value = "exit")]
+        name: String,
+        /// fwmark выхода (>= 0x100).
+        #[arg(long, default_value_t = 256)]
+        fwmark: u32,
+    },
+    /// Показать состояние chain-инбаундов/пира/SNI-карты (без изменений).
+    Status {
+        /// SSH-хост выхода (user@host или host из ~/.ssh/config).
+        #[arg(long)]
+        host: String,
     },
 }
 
@@ -134,9 +162,9 @@ pub enum ExitCommand {
         /// Принудительный протокол вместо перебора.
         #[arg(long, value_enum, default_value_t = ForceArg::Auto)]
         force: ForceArg,
-        /// Ссылка `vless://` (Reality или XHTTP).
+        /// Ссылки `vless://` (Reality и/или XHTTP); можно указать несколько.
         #[arg(long)]
-        vless: Option<String>,
+        vless: Vec<String>,
         /// Ссылка `vpn://` или путь к конфигу AmneziaWG.
         #[arg(long)]
         awg: Option<String>,
@@ -277,6 +305,7 @@ pub fn run_with_runner(
             restarters,
         ),
         Command::Exit { command } => cmd_exit(&state_path, command),
+        Command::Provision { command } => cmd_provision(command, runner),
         Command::Awg { command } => cmd_awg(&state_path, command, runner),
         Command::AwgSetup { iface } => cmd_awg_setup(&state_path, &iface, runner),
     }
@@ -421,14 +450,7 @@ fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
             awg,
         } => {
             let mut state = load_state(state_path)?;
-            let exit = build_exit(
-                &name,
-                fwmark,
-                force,
-                vless.as_deref(),
-                awg.as_deref(),
-                &state,
-            )?;
+            let exit = build_exit(&name, fwmark, force, &vless, awg.as_deref(), &state)?;
             state
                 .add_exit(exit)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -501,7 +523,7 @@ fn build_exit(
     name: &str,
     fwmark: Option<u32>,
     force: ForceArg,
-    vless: Option<&str>,
+    vless: &[String],
     awg: Option<&str>,
     state: &State,
 ) -> Result<Exit> {
@@ -509,10 +531,18 @@ fn build_exit(
     let mut xhttp = None;
     let mut awg_path = None;
 
-    if let Some(link) = vless {
+    for link in vless {
         match parse_vless(link).context("разбор ссылки vless://")? {
-            VlessPath::Reality(path) => reality = Some(path),
-            VlessPath::Xhttp(path) => xhttp = Some(path),
+            VlessPath::Reality(path) => {
+                if reality.replace(path).is_some() {
+                    bail!("для выхода `{name}` задано больше одной Reality-ссылки");
+                }
+            }
+            VlessPath::Xhttp(path) => {
+                if xhttp.replace(path).is_some() {
+                    bail!("для выхода `{name}` задано больше одной XHTTP-ссылки");
+                }
+            }
         }
     }
 
@@ -618,9 +648,29 @@ pub fn load_lists(path: Option<&Path>) -> Result<Lists> {
     serde_json::from_str(&text).with_context(|| format!("разбор списков `{}`", path.display()))
 }
 
+/// Провижининг выхода (`provision exit`) или статус (`provision status`).
+fn cmd_provision(command: ProvisionCommand, runner: &dyn CommandRunner) -> Result<()> {
+    match command {
+        ProvisionCommand::Exit { host, name, fwmark } => {
+            let report = crate::provision::provision_exit(runner, &host)
+                .map_err(|error| anyhow::anyhow!("провижининг {host}: {error}"))?;
+            println!(
+                "{}",
+                crate::provision::provision_output(&name, fwmark, &host, &report)
+            );
+        }
+        ProvisionCommand::Status { host } => {
+            let status = crate::provision::provision_status(runner, &host)
+                .map_err(|error| anyhow::anyhow!("статус {host}: {error}"))?;
+            println!("{status}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_awg_source, AwgCommand, Cli, Command, ExitCommand};
+    use super::{parse_awg_source, AwgCommand, Cli, Command, ExitCommand, ProvisionCommand};
     use clap::Parser;
 
     #[test]
@@ -672,6 +722,37 @@ mod tests {
             Command::Awg {
                 command: AwgCommand::Release { name: Some(name) }
             } if name == "se"
+        ));
+    }
+
+    #[test]
+    fn parses_provision_exit_and_status() {
+        let cli = Cli::try_parse_from([
+            "vpn-chain",
+            "provision",
+            "exit",
+            "--host",
+            "root@exit",
+            "--name",
+            "se",
+            "--fwmark",
+            "300",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Provision {
+                command: ProvisionCommand::Exit { ref host, ref name, fwmark }
+            } if host == "root@exit" && name == "se" && fwmark == 300
+        ));
+
+        let cli = Cli::try_parse_from(["vpn-chain", "provision", "status", "--host", "root@exit"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Provision {
+                command: ProvisionCommand::Status { ref host }
+            } if host == "root@exit"
         ));
     }
 

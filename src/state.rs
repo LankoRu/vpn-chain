@@ -144,6 +144,13 @@ pub struct XhttpPath {
     pub host: String,
     #[serde(default)]
     pub fingerprint: String,
+    /// Публичный ключ Reality для XHTTP поверх Reality (`security=reality`);
+    /// None — прежний формат XHTTP поверх TLS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// shortId Reality для XHTTP поверх Reality.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub short_id: String,
 }
 
 /// Путь AmneziaWG 3.1.
@@ -573,6 +580,9 @@ impl XhttpPath {
         validate_path_field(exit, "xhttp", "path", &self.path)?;
         validate_path_field(exit, "xhttp", "mode", &self.mode)?;
         validate_path_field(exit, "xhttp", "host", &self.host)?;
+        if let Some(public_key) = &self.public_key {
+            validate_path_field(exit, "xhttp", "public_key", public_key)?;
+        }
         Ok(())
     }
 }
@@ -648,6 +658,8 @@ mod tests {
             mode: "auto".to_string(),
             host: "cdn.example.com".to_string(),
             fingerprint: "chrome".to_string(),
+            public_key: None,
+            short_id: String::new(),
         }
     }
 

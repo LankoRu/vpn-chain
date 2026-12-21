@@ -87,3 +87,20 @@ SHALL использовать sendThrough = ru_egress_ip.
 
 - **WHEN** в состоянии задан ru_egress_ip и запрос идёт на RU-сайт
 - **THEN** outbound freedom использует sendThrough = ru_egress_ip
+
+### Requirement: XHTTP-путь поверх Reality
+
+Рендер XHTTP-outbound SHALL использовать `security=reality` с
+`realitySettings` (serverName, publicKey, shortId, fingerprint), если у
+`XhttpPath` задан public_key. Для прежнего формата (public_key не задан)
+рендер SHALL сохранять `security=tls` с `tlsSettings`.
+
+#### Scenario: XHTTP-over-Reality outbound
+
+- **WHEN** у выхода XHTTP-путь с public_key Reality
+- **THEN** outbound содержит security=reality и realitySettings, без tlsSettings
+
+#### Scenario: Прежний TLS-формат сохранён
+
+- **WHEN** у XHTTP-пути public_key не задан
+- **THEN** outbound содержит security=tls и tlsSettings
