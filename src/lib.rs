@@ -8,6 +8,7 @@ pub mod fallback;
 pub mod lists;
 pub mod parsers;
 pub mod provision;
+pub mod recover;
 pub mod render;
 pub mod state;
 

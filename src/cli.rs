@@ -106,6 +106,11 @@ pub enum Command {
         #[command(subcommand)]
         command: AwgCommand,
     },
+    /// Восстановитель выходов: диагностика, лестница ротации, карантин (M7).
+    Recover {
+        #[command(subcommand)]
+        command: RecoverCommand,
+    },
     /// Детерминированный перебор протоколов выходов (M6.5).
     Fallback {
         #[command(subcommand)]
@@ -140,6 +145,41 @@ pub enum ProvisionCommand {
         #[arg(long)]
         host: String,
     },
+}
+
+/// Подкоманды восстановителя.
+#[derive(Debug, Subcommand)]
+pub enum RecoverCommand {
+    /// Демон: цикл диагностики и детерминированной ротации.
+    Run {
+        /// Интервал циклов (по умолчанию 60s).
+        #[arg(long, default_value = "60s")]
+        interval: String,
+        /// Один цикл и выход.
+        #[arg(long)]
+        once: bool,
+        /// Только диагноз и план; никаких изменений.
+        #[arg(long)]
+        dry_run: bool,
+        /// Целевой xray-конфиг для перерендера после шага.
+        #[arg(long, default_value = "/etc/vpn-chain/xray.json")]
+        config: PathBuf,
+        /// Юнит для рестарта после перерендера.
+        #[arg(long, default_value = "vpn-chain-xray.service")]
+        unit: String,
+        /// Бинарь xray (валидация и api bo).
+        #[arg(long, default_value = "xray")]
+        xray: PathBuf,
+        /// Файл списков для рендера.
+        #[arg(long)]
+        lists: Option<PathBuf>,
+    },
+    /// Состояние recover.json.
+    Status,
+    /// Пауза: демон переживает цикл, но ничего не делает.
+    Pause,
+    /// Снять паузу.
+    Resume,
 }
 
 /// Подкоманды контроллера перебора.
@@ -332,6 +372,7 @@ pub fn run_with_runner(
         Command::Awg { command } => cmd_awg(&state_path, command, runner),
         Command::AwgSetup { iface } => cmd_awg_setup(&state_path, &iface, runner),
         Command::Fallback { command } => cmd_fallback(&state_path, command),
+        Command::Recover { command } => cmd_recover(&state_path, command, runner),
     }
 }
 
@@ -508,6 +549,165 @@ fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
             let json = serde_json::to_string_pretty(exit)?;
             println!("{json}");
             Ok(())
+        }
+    }
+}
+
+/// Команда `recover`: демон-восстановитель (см. [`crate::recover`]).
+fn cmd_recover(
+    state_path: &Path,
+    command: RecoverCommand,
+    runner: &dyn CommandRunner,
+) -> Result<()> {
+    use crate::apply::{apply, SystemctlRestarter, XrayTestValidator};
+    use crate::awg_apply::SystemCommandRunner;
+    use crate::recover::{
+        cycle, now_secs, pause_path, RecoverConfig, RecoverFile, SystemDiagnost, XuiRotator,
+    };
+    let dir = state_path.parent().unwrap_or(Path::new("."));
+    let recover_path = dir.join("recover.json");
+    match command {
+        RecoverCommand::Pause => {
+            fs::write(
+                pause_path(state_path),
+                format!(
+                    "{}
+",
+                    now_secs()
+                ),
+            )
+            .context("запись файла паузы")?;
+            println!("восстановитель на паузе");
+            Ok(())
+        }
+        RecoverCommand::Resume => {
+            match fs::remove_file(pause_path(state_path)) {
+                Ok(()) => println!("пауза снята"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    println!("пауза и не была установлена")
+                }
+                Err(e) => return Err(e).context("снятие паузы"),
+            }
+            Ok(())
+        }
+        RecoverCommand::Status => {
+            let file = RecoverFile::load(&recover_path).map_err(anyhow::Error::msg)?;
+            if file.exits.is_empty() {
+                println!("recover.json пуст (демон ещё не крутился)");
+            }
+            for (exit, e) in &file.exits {
+                println!(
+                    "{exit}\t{:?}\tшагов/сутки:{}\t{}",
+                    e.state,
+                    e.steps_today,
+                    e.last_diag.clone().unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        RecoverCommand::Run {
+            interval,
+            once,
+            dry_run,
+            config,
+            unit,
+            xray,
+            lists,
+        } => {
+            let period = crate::fallback::parse_probe_interval(&interval)
+                .context("некорректный --interval")?;
+            loop {
+                let state = load_state(state_path)?;
+                let mut file = RecoverFile::load(&recover_path).map_err(anyhow::Error::msg)?;
+                if pause_path(state_path).exists() {
+                    println!("пауза: цикл пропущен");
+                } else {
+                    let timeout = crate::fallback::parse_probe_interval(&state.probes.timeout)
+                        .unwrap_or(std::time::Duration::from_secs(10));
+                    let plan =
+                        crate::render::probe_plan(&state).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let mut diag = SystemDiagnost {
+                        runner,
+                        probe: crate::fallback::SocksHttpGetProbe {
+                            url: "http://speed.cloudflare.com/__down?bytes=65536".to_string(),
+                            timeout,
+                            min_body_bytes: 60_000,
+                        },
+                        small_probe: crate::fallback::SocksHttpGetProbe {
+                            url: "http://speed.cloudflare.com/__down?bytes=512".to_string(),
+                            timeout,
+                            min_body_bytes: 300,
+                        },
+                        ssh_hosts: file.ssh_hosts.clone(),
+                        public_urls: file.public_urls.clone(),
+                        ssh_timeout: std::time::Duration::from_secs(6),
+                        all_paths: plan
+                            .iter()
+                            .map(|p| (p.exit.clone(), p.kind, p.socks_port))
+                            .collect(),
+                    };
+                    let ssh_hosts_map = file.ssh_hosts.clone();
+                    let mut rotator_for = |name: &str| -> Option<Box<dyn crate::recover::Rotator>> {
+                        let host = ssh_hosts_map.get(name).cloned()?;
+                        let creds =
+                            crate::provision::detect_creds(&SystemCommandRunner, &host).ok()?;
+                        Some(Box::new(XuiRotator {
+                            runner: Box::new(SystemCommandRunner),
+                            creds,
+                        }))
+                    };
+                    let notify_cfg = file.notify.clone();
+                    let probe_for_notify = crate::fallback::SocksHttpGetProbe {
+                        url: "http://speed.cloudflare.com/__down?bytes=512".to_string(),
+                        timeout,
+                        min_body_bytes: 1,
+                    };
+                    let mut notify = |text: &str| {
+                        let Some(cfg) = &notify_cfg else { return };
+                        use crate::fallback::PathProbe;
+                        let port = plan
+                            .iter()
+                            .find(|p| probe_for_notify.alive(p.socks_port))
+                            .map(|p| p.socks_port);
+                        if let Err(e) = crate::recover::send_telegram(runner, cfg, port, text) {
+                            eprintln!("notify: {e}");
+                        }
+                    };
+                    let validator = XrayTestValidator {
+                        binary: xray.clone(),
+                    };
+                    let restarter = SystemctlRestarter { unit: unit.clone() };
+                    let lists_path = lists.clone();
+                    let mut persist = |st: &mut State| -> Result<(), String> {
+                        save_state(state_path, st).map_err(|e| e.to_string())?;
+                        let lists = load_lists(lists_path.as_deref()).map_err(|e| e.to_string())?;
+                        apply(st, &lists, &config, &validator, &restarter)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    };
+                    let out = cycle(
+                        &state,
+                        &mut file,
+                        &RecoverConfig::default(),
+                        &mut diag,
+                        &mut rotator_for,
+                        &mut persist,
+                        &mut notify,
+                        dry_run,
+                        now_secs(),
+                    );
+                    for action in &out.actions {
+                        println!("{}: {}", action.exit, action.summary);
+                    }
+                    if let Err(e) = file.save(&recover_path) {
+                        eprintln!("recover.json: {e}");
+                    }
+                }
+                if once {
+                    return Ok(());
+                }
+                std::thread::sleep(period);
+            }
         }
     }
 }
@@ -757,6 +957,7 @@ fn cmd_provision(command: ProvisionCommand, runner: &dyn CommandRunner) -> Resul
 mod tests {
     use super::{
         parse_awg_source, AwgCommand, Cli, Command, ExitCommand, FallbackCommand, ProvisionCommand,
+        RecoverCommand,
     };
     use clap::Parser;
 
@@ -841,6 +1042,34 @@ mod tests {
                 command: ProvisionCommand::Status { ref host }
             } if host == "root@exit"
         ));
+    }
+
+    #[test]
+    fn parses_recover_subcommands() {
+        let cli =
+            Cli::try_parse_from(["vpn-chain", "recover", "run", "--once", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Recover {
+                command: RecoverCommand::Run {
+                    once: true,
+                    dry_run: true,
+                    ..
+                }
+            }
+        ));
+        for (args, _) in [
+            (vec!["recover", "status"], 0),
+            (vec!["recover", "pause"], 0),
+            (vec!["recover", "resume"], 0),
+        ] {
+            let mut full = vec!["vpn-chain"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            full.extend(args.into_iter().map(String::from));
+            Cli::try_parse_from(full).unwrap();
+        }
     }
 
     #[test]

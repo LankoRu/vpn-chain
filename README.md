@@ -56,4 +56,12 @@ tproxy; `awg release` снимает их. Юнит `vpn-chain-awg@` подни�
 override'ом балансировщика (`xray api bo`) без рестарта xray. Очередь,
 критерии и откат — в [`docs/fallback.md`](docs/fallback.md).
 
+## Восстановитель выходов (recover)
+
+`vpn-chain recover run` — детерминированная диагностика отказов
+(заморозка протокола / бан IP / падение сервера), лестница ротации
+chain-инбаундов через 3x-ui API с backoff и суточными лимитами, карантин и
+уведомления. Диагноз без изменений: `recover run --once --dry-run`.
+Детали — [`docs/recover.md`](docs/recover.md).
+
 Подробности согласованного решения — в `openspec/config.yaml` (context).

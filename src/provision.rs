@@ -128,7 +128,7 @@ impl ProvisionReport {
 }
 
 /// Выполняет команду на выходе через SSH.
-fn ssh(runner: &dyn CommandRunner, host: &str, script: &str) -> Result<String, String> {
+pub(crate) fn ssh(runner: &dyn CommandRunner, host: &str, script: &str) -> Result<String, String> {
     // Мультиплексирование: десятки вызовов API идут по одному SSH-соединению,
     // иначе sshd на выходе упирается в MaxStartups и рвёт подключения.
     let control = format!("/tmp/vpn-chain-{}", host.replace(['@', ':', '/'], "_"));
@@ -156,13 +156,13 @@ fn ssh(runner: &dyn CommandRunner, host: &str, script: &str) -> Result<String, S
 }
 
 /// Экранирует строку для одинарных кавычек POSIX shell.
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Достаёт JSON-поле панели: 3x-ui возвращает часть полей объектом, а старые
 /// версии — строкой с JSON внутри. Поддерживаются оба вида.
-fn nested_json(value: &Value, key: &str) -> Value {
+pub(crate) fn nested_json(value: &Value, key: &str) -> Value {
     match value.get(key) {
         Some(Value::String(text)) => serde_json::from_str(text).unwrap_or(Value::Null),
         Some(other) => other.clone(),
@@ -300,7 +300,7 @@ fn client_exists(inbound: &Value, email: &str) -> bool {
 }
 
 /// Генерирует пару ключей Reality на выходе.
-fn gen_keys(runner: &dyn CommandRunner, host: &str) -> Result<(String, String), String> {
+pub(crate) fn gen_keys(runner: &dyn CommandRunner, host: &str) -> Result<(String, String), String> {
     let out = ssh(
         runner,
         host,

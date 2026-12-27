@@ -275,6 +275,74 @@ fn exit_add_without_paths_fails() {
 }
 
 #[test]
+fn recover_pause_status_resume_roundtrip() {
+    let dir = TempDir::new("recover-pause");
+    let state = init_state(&dir);
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let st = state.to_str().unwrap().to_string();
+    let run = |sub: &str| -> Vec<String> {
+        vec![
+            "vpn-chain".to_string(),
+            "--state".to_string(),
+            st.clone(),
+            "recover".to_string(),
+            sub.to_string(),
+        ]
+    };
+    fn to_args(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    let a = run("pause");
+    run_cli(&to_args(&a), &restarts).expect("pause");
+    assert!(dir.join("recover.pause").exists());
+    let a = run("status");
+    run_cli(&to_args(&a), &restarts).expect("status на пустом файле ок");
+    let a = run("resume");
+    run_cli(&to_args(&a), &restarts).expect("resume");
+    assert!(!dir.join("recover.pause").exists());
+    run_cli(&to_args(&a), &restarts).expect("повторный resume идемпотентен");
+}
+
+#[test]
+fn recover_dry_run_once_writes_file_without_rotations() {
+    let dir = TempDir::new("recover-dry");
+    let state = init_state(&dir);
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let base = || -> Vec<String> {
+        vec![
+            "vpn-chain".to_string(),
+            "--state".to_string(),
+            state.to_str().unwrap().to_string(),
+            "recover".to_string(),
+            "run".to_string(),
+            "--once".to_string(),
+            "--dry-run".to_string(),
+            "--config".to_string(),
+            dir.join("xray.json").to_str().unwrap().to_string(),
+        ]
+    };
+    let owned = base();
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    run_cli(&args, &restarts).expect("dry-run цикл");
+    let file = dir.join("recover.json");
+    assert!(file.exists(), "recover.json записан");
+    assert!(fs::read_to_string(&file).unwrap().contains("exits"));
+    assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    // пауза полностью глушит цикл
+    let pause_args = [
+        "vpn-chain",
+        "--state",
+        state.to_str().unwrap(),
+        "recover",
+        "pause",
+    ];
+    run_cli(&pause_args, &restarts).unwrap();
+    fs::remove_file(&file).unwrap();
+    run_cli(&args, &restarts).unwrap();
+    assert!(!file.exists(), "на паузе recover.json не пишется");
+}
+
+#[test]
 fn fallback_run_once_is_smoke_safe_without_xray() {
     let dir = TempDir::new("fallback-once");
     let state = init_state(&dir);
