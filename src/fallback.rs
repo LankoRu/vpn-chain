@@ -104,7 +104,7 @@ impl PathProbe for SocksHttpGetProbe {
 }
 
 impl SocksHttpGetProbe {
-    pub fn try_probe(&self, socks_port: u16) -> std::io::Result<usize> {
+    fn try_probe(&self, socks_port: u16) -> std::io::Result<usize> {
         let (host, port, path) =
             split_http_url(&self.url).ok_or_else(|| std::io::Error::other("плохой URL пробы"))?;
         let addr = ("127.0.0.1", socks_port)
@@ -141,10 +141,11 @@ impl SocksHttpGetProbe {
             0x04 => stream.read_exact(&mut [0u8; 18])?,
             other => return Err(std::io::Error::other(format!("unknown ATYP {other}"))),
         }
-        write!(
-            stream,
+        // write_fmt у TcpStream не ретраит EINTR/недопис — только write_all
+        let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-        )?;
+        );
+        stream.write_all(request.as_bytes())?;
         let mut buf: Vec<u8> = Vec::with_capacity(70 * 1024);
         let mut chunk = [0u8; 8 * 1024];
         loop {
@@ -783,9 +784,6 @@ mod tests {
             timeout: Duration::from_secs(5),
             min_body_bytes: 60_000,
         };
-        if let Err(e) = probe.try_probe(port) {
-            panic!("probe error: {e:?}");
-        }
         assert!(probe.alive(port));
         server.join().unwrap();
     }

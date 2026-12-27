@@ -360,12 +360,8 @@ fn direct_http_ok(url: &str, timeout: Duration, min_bytes: usize) -> bool {
 
 fn write_and_count(stream: &mut std::net::TcpStream, host: &str, path: &str) -> usize {
     use std::io::{Read, Write};
-    if write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-    )
-    .is_err()
-    {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
         return 0;
     }
     let mut buf = Vec::new();
