@@ -1,0 +1,141 @@
+name: ci
+# Проверки + сборка статических бинарей + авто-релиз (паттерн vps-admin):
+# push в main → тесты/build зелёные → тег v0.1.x → Release с sha256sums.txt.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  XRAY_VERSION: v26.11.9
+  AMNEZIAWG_GO_TAG: v3.1.20261116
+  GO_VERSION: "1.24"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: shellcheck
+        run: |
+          python3 -m pip install --quiet shellcheck-py
+          shellcheck -S warning scripts/*.sh
+      - name: xray (pinned, для xray run -test матрицы)
+        run: |
+          mkdir -p .tmp/xray
+          curl -fsSLo .tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          python3 -c "import zipfile;zipfile.ZipFile('.tmp/xray.zip').extractall('.tmp/xray')"
+          chmod +x .tmp/xray/xray
+          .tmp/xray/xray version | head -1
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+        env:
+          VPN_CHAIN_XRAY_BIN: ${{ github.workspace }}/.tmp/xray/xray
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            goarch: amd64
+            out: linux-amd64
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            goarch: arm64
+            out: linux-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.rust_target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.rust_target }}-cargo-
+      - name: build vpn-chain (musl, статический)
+        run: |
+          cargo build --release --locked --target ${{ matrix.rust_target }}
+          bin=target/${{ matrix.rust_target }}/release/vpn-chain
+          file "$bin" | grep -q 'statically linked'
+          "$bin" --version
+          mkdir -p dist
+          cp "$bin" "dist/vpn-chain-${{ matrix.out }}"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: build amneziawg-go (pinned tag, CGO_ENABLED=0)
+        run: |
+          git clone --depth 1 --branch "$AMNEZIAWG_GO_TAG" https://github.com/amnezia-vpn/amneziawg-go /tmp/awg
+          mkdir -p dist
+          (cd /tmp/awg && CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -ldflags '-s -w' -o "$GITHUB_WORKSPACE/dist/amneziawg-go-${{ matrix.out }}")
+      - name: проверка amneziawg-go
+        run: |
+          bin=dist/amneziawg-go-${{ matrix.out }}
+          file "$bin" | grep -Eq 'static(all)?[ -]?linked|statically linked'
+          "$bin" --help >/dev/null 2>&1
+      - name: guard — артефакты только из whitelist
+        run: |
+          ls dist | grep -vE '^(vpn-chain|amneziawg-go)-linux-(amd64|arm64)$' && { echo "посторонние артефакты"; exit 1; } || true
+          [ -z "$(ls dist)" ] && exit 1 || true
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bins-${{ matrix.out }}
+          path: dist/*
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bins-*
+          path: dist
+          merge-multiple: true
+      - name: sha256sums
+        working-directory: dist
+        run: sha256sum * > sha256sums.txt
+      - name: следующий тег и релиз
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || echo "")
+          if [ -z "$latest" ]; then
+            tag=v0.1.0
+          else
+            IFS=. read -r maj min patch <<< "${latest#v}"
+            tag="v${maj}.${min}.$((patch + 1))"
+          fi
+          gh release create "$tag" dist/* --title "$tag" --notes "vpn-chain + amneziawg-go (linux amd64/arm64, статические) + sha256sums.txt; commit ${GITHUB_SHA}"
+          echo "создан релиз $tag"
