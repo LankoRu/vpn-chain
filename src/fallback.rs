@@ -104,7 +104,7 @@ impl PathProbe for SocksHttpGetProbe {
 }
 
 impl SocksHttpGetProbe {
-    fn try_probe(&self, socks_port: u16) -> std::io::Result<usize> {
+    pub fn try_probe(&self, socks_port: u16) -> std::io::Result<usize> {
         let (host, port, path) =
             split_http_url(&self.url).ok_or_else(|| std::io::Error::other("плохой URL пробы"))?;
         let addr = ("127.0.0.1", socks_port)
@@ -783,6 +783,9 @@ mod tests {
             timeout: Duration::from_secs(5),
             min_body_bytes: 60_000,
         };
+        if let Err(e) = probe.try_probe(port) {
+            panic!("probe error: {e:?}");
+        }
         assert!(probe.alive(port));
         server.join().unwrap();
     }
