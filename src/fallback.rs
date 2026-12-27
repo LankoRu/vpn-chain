@@ -762,17 +762,21 @@ mod tests {
             let mut rest = vec![0u8; head[4] as usize + 2];
             sock.read_exact(&mut rest).unwrap();
             sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 80]).unwrap();
+            let mut reader = std::io::BufReader::new(&mut sock);
             let mut got = Vec::new();
-            let mut one = [0u8; 1];
+            // читаем GET до \r\n\r\n
             while !got.ends_with(b"\r\n\r\n") {
-                if sock.read(&mut one).unwrap() == 0 {
+                let mut one = [0u8; 1];
+                if reader.read(&mut one).unwrap_or(0) == 0 {
                     break;
                 }
                 got.push(one[0]);
             }
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
-                .unwrap();
-            sock.write_all(&vec![b'x'; 65536]).unwrap();
+            drop(reader);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n");
+            let _ = sock.write_all(&vec![b'x'; 65536]);
+            // half-close: клиент дочитает тело и увидит EOF; ошибок записи не ловим
+            let _ = sock.shutdown(std::net::Shutdown::Write);
         });
         let probe = SocksHttpGetProbe {
             url: "http://speed.cloudflare.com/__down?bytes=65536".to_string(),
