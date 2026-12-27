@@ -96,11 +96,11 @@ jobs:
           mkdir -p dist
           (cd /tmp/awg && CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} \
             go build -trimpath -ldflags '-s -w' -o "$GITHUB_WORKSPACE/dist/amneziawg-go-${{ matrix.out }}")
-      - name: проверка amneziawg-go
+      - name: проверка артефактов (без запуска кросс-бинарей)
         run: |
-          bin=dist/amneziawg-go-${{ matrix.out }}
-          file "$bin" | grep -Eq 'statically linked|static'
-          "$bin" --help >/dev/null 2>&1
+          file "dist/amneziawg-go-${{ matrix.out }}" | grep -Eq 'static(ally)? linked'
+          file "dist/vpn-chain-${{ matrix.out }}" | grep -Eq 'static(ally)? linked'
+          [ -s "dist/amneziawg-go-${{ matrix.out }}" ]
       - name: guard — артефакты только из whitelist
         run: |
           ls dist | grep -vE '^(vpn-chain|amneziawg-go)-linux-(amd64|arm64)$' && { echo "посторонние артефакты"; exit 1; } || true
