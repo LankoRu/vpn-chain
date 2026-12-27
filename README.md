@@ -48,4 +48,12 @@ tproxy; `awg release` снимает их. Юнит `vpn-chain-awg@` подни�
 вызывает `vpn-chain awg-setup %i`. Userspace-режим, марки, tproxy и ограничения
 описаны в [`docs/awg.md`](docs/awg.md).
 
+## Перебор протоколов выходов (fallback)
+
+`vpn-chain fallback run` — детерминированный перебор путей выхода по очереди
+приоритета (`path_order` в состоянии): проба 64 КБ через тестовый SOCKS пути,
+переключение после 3 неудач, возврат с backoff 90 с, фиксация выбора
+override'ом балансировщика (`xray api bo`) без рестарта xray. Очередь,
+критерии и откат — в [`docs/fallback.md`](docs/fallback.md).
+
 Подробности согласованного решения — в `openspec/config.yaml` (context).

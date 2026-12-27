@@ -10,6 +10,7 @@
 //! на временном состоянии и с mock-объектами.
 
 use std::fs;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::apply::{apply, ApplyOutcome, ConfigValidator, ServiceRestarter};
 use crate::awg_apply::{apply_awg, release_awg, setup_awg_interface, CommandRunner};
 use crate::lists::{UpdatePaths, UreqFetcher};
-use crate::parsers::{parse_awg_conf, parse_vless, parse_vpn_link, VlessPath};
+use crate::parsers::{parse_awg_conf, parse_vless, parse_vpn_link, VlessPath, MAX_VPN_LINK};
 use crate::render::Lists;
 use crate::state::{
     DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, State, FWMARK_BASE,
@@ -105,6 +106,11 @@ pub enum Command {
         #[command(subcommand)]
         command: AwgCommand,
     },
+    /// Детерминированный перебор протоколов выходов (M6.5).
+    Fallback {
+        #[command(subcommand)]
+        command: FallbackCommand,
+    },
     /// Настроить уже поднятый AWG-интерфейс (вызывается юнитом
     /// `vpn-chain-awg@` как ExecStartPost после `amneziawg-go -f %i`).
     AwgSetup {
@@ -133,6 +139,23 @@ pub enum ProvisionCommand {
         /// SSH-хост выхода (user@host или host из ~/.ssh/config).
         #[arg(long)]
         host: String,
+    },
+}
+
+/// Подкоманды контроллера перебора.
+#[derive(Debug, Subcommand)]
+pub enum FallbackCommand {
+    /// Крутить цикл проб и переключений (для systemd-юнита).
+    Run {
+        /// Один цикл и выход (проверка/отладка).
+        #[arg(long)]
+        once: bool,
+        /// Бинарь xray для `xray api bo`.
+        #[arg(long, default_value = "xray")]
+        xray: PathBuf,
+        /// Адрес API xray.
+        #[arg(long, default_value = "127.0.0.1:10085")]
+        api: String,
     },
 }
 
@@ -165,7 +188,7 @@ pub enum ExitCommand {
         /// Ссылки `vless://` (Reality и/или XHTTP); можно указать несколько.
         #[arg(long)]
         vless: Vec<String>,
-        /// Ссылка `vpn://` или путь к конфигу AmneziaWG.
+        /// Ссылка vpn://, `-` для чтения ссылки из stdin или путь к .conf AmneziaWG.
         #[arg(long)]
         awg: Option<String>,
     },
@@ -308,6 +331,7 @@ pub fn run_with_runner(
         Command::Provision { command } => cmd_provision(command, runner),
         Command::Awg { command } => cmd_awg(&state_path, command, runner),
         Command::AwgSetup { iface } => cmd_awg_setup(&state_path, &iface, runner),
+        Command::Fallback { command } => cmd_fallback(&state_path, command),
     }
 }
 
@@ -488,6 +512,57 @@ fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
     }
 }
 
+/// Команда `fallback`: контроллер перебора (см. [`crate::fallback`]).
+fn cmd_fallback(state_path: &Path, command: FallbackCommand) -> Result<()> {
+    use crate::fallback::{
+        parse_probe_interval, FallbackConfig, FallbackController, SocksHttpGetProbe,
+        XrayBalancerOverride, RECONCILE_EVERY_TICKS,
+    };
+    let FallbackCommand::Run { once, xray, api } = command;
+    let state = load_state(state_path)?;
+    let interval = parse_probe_interval(&state.probes.interval)
+        .context("некорректный probes.interval в состоянии")?;
+    let timeout =
+        parse_probe_interval(&state.probes.timeout).unwrap_or(std::time::Duration::from_secs(10));
+    let probe = SocksHttpGetProbe {
+        url: "http://speed.cloudflare.com/__down?bytes=65536".to_string(),
+        timeout,
+        min_body_bytes: 60_000,
+    };
+    let mut override_api = XrayBalancerOverride {
+        runner: crate::awg_apply::SystemCommandRunner,
+        xray_bin: xray,
+        server: api,
+    };
+    let mut controller =
+        FallbackController::new(&state, FallbackConfig::default()).map_err(anyhow::Error::msg)?;
+    loop {
+        let events = controller.tick(&probe, &mut override_api);
+        for event in events {
+            eprintln!(
+                "fallback: {}: {} -> {} ({})",
+                event.balancer,
+                event.from.unwrap_or_else(|| "default".to_string()),
+                event.to.unwrap_or_else(|| "fallback-конфига".to_string()),
+                event.reason
+            );
+        }
+        if controller.tick_count() % RECONCILE_EVERY_TICKS == 0 {
+            controller.reassert(&mut override_api);
+        }
+        if once {
+            for (balancer, tag) in controller.selections() {
+                println!(
+                    "{balancer}\t{}",
+                    tag.unwrap_or_else(|| "default".to_string())
+                );
+            }
+            return Ok(());
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 /// Команды `awg`: подъём и снятие AWG-интерфейсов поверх движка
 /// [`crate::awg_apply`]. Ошибки движка — с контекстом команды.
 fn cmd_awg(state_path: &Path, command: AwgCommand, runner: &dyn CommandRunner) -> Result<()> {
@@ -561,12 +636,22 @@ fn build_exit(
         reality,
         xhttp,
         awg: awg_path,
+        path_order: None,
     })
 }
 
 /// Разбирает AWG-путь из ссылки `vpn://` или из файла конфига.
 fn parse_awg_source(source: &str) -> Result<crate::state::AwgPath> {
     let trimmed = source.trim();
+    if trimmed == "-" {
+        let mut link = String::new();
+        io::stdin()
+            .lock()
+            .take((MAX_VPN_LINK + 1) as u64)
+            .read_to_string(&mut link)
+            .context("чтение ссылки vpn:// из stdin")?;
+        return Ok(parse_vpn_link(&link)?);
+    }
     // Схема проверяется по `://`, без побайтового среза: путь с не-ASCII
     // символами не должен ни паниковать, ни приниматься за ссылку.
     if trimmed
@@ -670,7 +755,9 @@ fn cmd_provision(command: ProvisionCommand, runner: &dyn CommandRunner) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_awg_source, AwgCommand, Cli, Command, ExitCommand, ProvisionCommand};
+    use super::{
+        parse_awg_source, AwgCommand, Cli, Command, ExitCommand, FallbackCommand, ProvisionCommand,
+    };
     use clap::Parser;
 
     #[test]
@@ -753,6 +840,31 @@ mod tests {
             Command::Provision {
                 command: ProvisionCommand::Status { ref host }
             } if host == "root@exit"
+        ));
+    }
+
+    #[test]
+    fn parses_fallback_run() {
+        let cli = Cli::try_parse_from([
+            "vpn-chain",
+            "fallback",
+            "run",
+            "--once",
+            "--xray",
+            "/usr/local/bin/xray",
+            "--api",
+            "127.0.0.1:10085",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fallback {
+                command: FallbackCommand::Run {
+                    once: true,
+                    ref xray,
+                    ref api,
+                }
+            } if xray.display().to_string() == "/usr/local/bin/xray" && api == "127.0.0.1:10085"
         ));
     }
 

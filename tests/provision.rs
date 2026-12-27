@@ -580,7 +580,7 @@ fn awg_peer_added_without_touching_obfuscation() {
         parsed.dns,
         vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]
     );
-    assert_eq!(parsed.keepalive, Some(25));
+    assert_eq!(parsed.keepalive, Some(25.into()));
     assert_eq!(parsed.obfuscation.get("Jc").map(String::as_str), Some("4"));
     assert_eq!(
         parsed.obfuscation.get("Jmin").map(String::as_str),

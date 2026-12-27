@@ -158,6 +158,7 @@ fn sample_state() -> State {
             reality: None,
             xhttp: None,
             awg: Some(parse_awg_conf(AWG_CONF).unwrap()),
+            path_order: None,
         }],
         pins: vec![],
         custom_direct: vec![],

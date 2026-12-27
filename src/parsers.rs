@@ -1,14 +1,16 @@
 //! Разбор ссылок подключения и конфигов AmneziaWG в нормализованные пути выхода.
 //!
-//! Поддерживаются `vless://` (Reality и XHTTP), `vpn://` (base64url с AWG-конфигом
-//! внутри) и текстовый `.conf` AmneziaWG. Функции чистые: при ошибке возвращается
+//! Поддерживаются `vless://` (Reality и XHTTP), `vpn://` (текстовый AWG-конфиг
+//! или контейнер Amnezia) и файл `.conf`. Функции чистые: при ошибке возвращается
 //! [`ParseError`], никакое состояние не меняется.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use base64::Engine;
+use flate2::{Decompress, FlushDecompress, Status};
 use ipnet::IpNet;
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::state::{AwgPath, RealityPath, XhttpPath};
@@ -49,6 +51,16 @@ pub enum ParseError {
     InvalidBase64(String),
     #[error("декодированный vpn:// не является UTF-8 текстом")]
     NonUtf8Config,
+    #[error("некорректный PersistentKeepalive: {0}")]
+    InvalidKeepalive(&'static str),
+    #[error("ссылка vpn:// или её профиль превышает допустимый размер")]
+    VpnLinkTooLarge,
+    #[error("повреждён контейнер Amnezia в ссылке vpn://")]
+    InvalidVpnContainer,
+    #[error("в ссылке vpn:// нет одного полного профиля AmneziaWG; экспортируйте .conf")]
+    MissingVpnAwgProfile,
+    #[error("некорректный профиль AmneziaWG в ссылке vpn://")]
+    InvalidVpnAwgProfile,
 
     #[error("строка {line}: ожидается `ключ = значение`")]
     MalformedLine { line: usize },
@@ -214,7 +226,7 @@ pub fn parse_awg_conf(input: &str) -> Result<AwgPath, ParseError> {
     let endpoint = take_field(&mut peer, "Peer", "Endpoint")?;
     let (endpoint_host, endpoint_port) = split_endpoint(&endpoint)?;
     let keepalive = match peer.remove("PersistentKeepalive") {
-        Some(value) => Some(parse_u16(&value, "PersistentKeepalive")?),
+        Some(value) => Some(value.parse().map_err(ParseError::InvalidKeepalive)?),
         None => None,
     };
 
@@ -233,15 +245,21 @@ pub fn parse_awg_conf(input: &str) -> Result<AwgPath, ParseError> {
     })
 }
 
-/// Декодирует ссылку `vpn://` (base64url) в AWG-конфиг и разбирает его.
+pub(crate) const MAX_VPN_LINK: usize = 2 * 1024 * 1024;
+const MAX_VPN_PROFILE: usize = 1024 * 1024;
+
+/// Декодирует текстовый AWG-конфиг или профиль из контейнера Amnezia.
 pub fn parse_vpn_link(input: &str) -> Result<AwgPath, ParseError> {
+    if input.len() > MAX_VPN_LINK {
+        return Err(ParseError::VpnLinkTooLarge);
+    }
     let input = input.trim();
     if input.is_empty() {
         return Err(ParseError::EmptyInput);
     }
     let (scheme, payload) = split_scheme(input).ok_or(ParseError::MalformedUrl)?;
     if !scheme.eq_ignore_ascii_case("vpn") {
-        return Err(ParseError::UnsupportedScheme(scheme.to_string()));
+        return Err(ParseError::UnsupportedScheme("не vpn".into()));
     }
 
     let payload: String = payload
@@ -260,9 +278,183 @@ pub fn parse_vpn_link(input: &str) -> Result<AwgPath, ParseError> {
 
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
-        .map_err(|error| ParseError::InvalidBase64(error.to_string()))?;
-    let text = String::from_utf8(decoded).map_err(|_| ParseError::NonUtf8Config)?;
-    parse_awg_conf(&text)
+        .map_err(|_| ParseError::InvalidBase64("недопустимые символы или длина".into()))?;
+    if decoded.len() > MAX_VPN_PROFILE {
+        return Err(ParseError::VpnLinkTooLarge);
+    }
+    if decoded.starts_with(&[0]) || decoded.get(4) == Some(&0x78) && decoded.contains(&0) {
+        let data = decompress_qt(&decoded)?;
+        return parse_amnezia_json(&data);
+    }
+    let text = std::str::from_utf8(&decoded).map_err(|_| ParseError::NonUtf8Config)?;
+    if text.trim_start().starts_with('{') {
+        parse_amnezia_json(&decoded)
+    } else {
+        parse_awg_conf(text).map_err(|_| ParseError::InvalidVpnAwgProfile)
+    }
+}
+
+fn decompress_qt(decoded: &[u8]) -> Result<Vec<u8>, ParseError> {
+    let (header, compressed) = decoded
+        .split_at_checked(4)
+        .ok_or(ParseError::InvalidVpnContainer)?;
+    let size = u32::from_be_bytes(header.try_into().expect("заголовок из 4 байт")) as usize;
+    if size > MAX_VPN_PROFILE {
+        return Err(ParseError::VpnLinkTooLarge);
+    }
+    let mut output = vec![0; MAX_VPN_PROFILE + 1];
+    let mut zlib = Decompress::new(true);
+    if !matches!(
+        zlib.decompress(compressed, &mut output, FlushDecompress::Finish),
+        Ok(Status::StreamEnd)
+    ) || zlib.total_out() != size as u64
+        || zlib.total_in() != compressed.len() as u64
+    {
+        return Err(ParseError::InvalidVpnContainer);
+    }
+    output.truncate(size);
+    Ok(output)
+}
+
+fn parse_amnezia_json(data: &[u8]) -> Result<AwgPath, ParseError> {
+    let root: Value = serde_json::from_slice(data).map_err(|_| ParseError::InvalidVpnContainer)?;
+    amnezia_awg_profile(&root)
+}
+
+fn amnezia_awg_profile(root: &Value) -> Result<AwgPath, ParseError> {
+    let missing = ParseError::MissingVpnAwgProfile;
+    let containers = root["containers"].as_array().ok_or(missing)?;
+    let candidates: Vec<_> = containers.iter().filter(|c| c["awg"].is_object()).collect();
+    let selected: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|c| {
+            c["container"].as_str().is_some()
+                && c["container"].as_str() == root["defaultContainer"].as_str()
+        })
+        .collect();
+    let [container] = (if selected.is_empty() {
+        &candidates
+    } else {
+        &selected
+    })
+    .as_slice() else {
+        return Err(ParseError::MissingVpnAwgProfile);
+    };
+    let last = &container["awg"]["last_config"];
+    let profile = match last.as_str() {
+        Some(text) if !text.trim_start().starts_with('{') => {
+            return validate_amnezia_awg(text);
+        }
+        Some(text) => serde_json::from_str(text).map_err(|_| ParseError::InvalidVpnAwgProfile)?,
+        None if last.is_object() => last.clone(),
+        None => return Err(ParseError::MissingVpnAwgProfile),
+    };
+    if let Some(text) = profile["config"].as_str().filter(|s| !s.trim().is_empty()) {
+        return validate_amnezia_awg(text);
+    }
+    let mut conf = String::from("[Interface]\n");
+    let mut peer = String::from("[Peer]\n");
+    for (field, key, required, is_peer) in [
+        ("client_priv_key", "PrivateKey", true, false),
+        ("client_ip", "Address", true, false),
+        ("mtu", "MTU", false, false),
+        ("server_pub_key", "PublicKey", true, true),
+        ("psk_key", "PresharedKey", false, true),
+        ("persistent_keep_alive", "PersistentKeepalive", false, true),
+    ] {
+        let output = if is_peer { &mut peer } else { &mut conf };
+        let value = &profile[field];
+        if required || !value.is_null() {
+            let value = match value {
+                Value::Number(n) if !required => n.to_string(),
+                Value::String(s) => s.clone(),
+                _ => return Err(ParseError::InvalidVpnAwgProfile),
+            };
+            if required || !value.is_empty() {
+                append_awg_field(output, key, &value)?;
+            }
+        }
+    }
+    for key in [
+        "Jc",
+        "Jmin",
+        "Jmax",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "I1",
+        "I2",
+        "I3",
+        "I4",
+        "I5",
+        "HeaderProtectionKey",
+        "ContentPaddingAddition",
+        "RekeyAfterTime",
+        "RekeyTimeout",
+        "RejectAfterTime",
+        "KeepaliveTimeout",
+        "MaxHandshakeAttempts",
+        "RandomTrailers",
+        "DisableCookies",
+    ] {
+        match &profile[key] {
+            Value::Null => (),
+            Value::String(value) => append_awg_field(&mut conf, key, value)?,
+            Value::Number(n) => append_awg_field(&mut conf, key, &n.to_string())?,
+            _ => return Err(ParseError::InvalidVpnAwgProfile),
+        }
+    }
+    let dns: Vec<_> = ["dns1", "dns2"]
+        .iter()
+        .filter_map(|&k| root[k].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    if !dns.is_empty() {
+        append_awg_field(&mut conf, "DNS", &dns.join(", "))?;
+    }
+    let host = profile["hostName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| root["hostName"].as_str())
+        .ok_or(ParseError::InvalidVpnAwgProfile)?;
+    let port = [&profile["port"], &container["awg"]["port"]]
+        .into_iter()
+        .find_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|&p| p > 0 && p <= u16::MAX as u64)
+        .ok_or(ParseError::InvalidVpnAwgProfile)?;
+    let ips = profile["allowed_ips"]
+        .as_array()
+        .and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .ok_or(ParseError::InvalidVpnAwgProfile)?;
+    append_awg_field(&mut peer, "Endpoint", &format!("{host}:{port}"))?;
+    append_awg_field(&mut peer, "AllowedIPs", &ips.join(", "))?;
+    conf.push_str(&peer);
+    validate_amnezia_awg(&conf)
+}
+
+fn append_awg_field(conf: &mut String, key: &str, value: &str) -> Result<(), ParseError> {
+    // Значения JSON не должны превращаться в дополнительные строки .conf.
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(ParseError::InvalidVpnAwgProfile);
+    }
+    conf.push_str(key);
+    conf.push_str(" = ");
+    conf.push_str(value);
+    conf.push('\n');
+    Ok(())
+}
+
+fn validate_amnezia_awg(text: &str) -> Result<AwgPath, ParseError> {
+    let path = parse_awg_conf(text).map_err(|_| ParseError::InvalidVpnAwgProfile)?;
+    if path.allowed_ips.is_empty() {
+        return Err(ParseError::InvalidVpnAwgProfile);
+    }
+    Ok(path)
 }
 
 #[derive(Clone, Copy)]
@@ -610,6 +802,95 @@ mod tests {
     const VPN_LINK: &str = include_str!("../tests/fixtures/vpn-link.txt");
     const REALITY_PUBLIC_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+    fn vpn_url(data: &[u8]) -> String {
+        format!(
+            "vpn://{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+        )
+    }
+
+    fn qt_pack(data: &[u8], size: u32) -> Vec<u8> {
+        use std::io::Write;
+        let mut zlib = flate2::write::ZlibEncoder::new(
+            size.to_be_bytes().to_vec(),
+            flate2::Compression::fast(),
+        );
+        zlib.write_all(data).unwrap();
+        zlib.finish().unwrap()
+    }
+
+    #[test]
+    fn amnezia_json_and_qt_profiles_match_conf() {
+        let profile = serde_json::json!({"containers": [{"container":"amnezia-awg", "awg": {
+            "last_config": serde_json::json!({"config":AWG_CONF}).to_string()
+        }}]})
+        .to_string();
+        let expected = parse_awg_conf(AWG_CONF).unwrap();
+        assert_eq!(
+            parse_vpn_link(&vpn_url(profile.as_bytes())).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_vpn_link(&vpn_url(&qt_pack(profile.as_bytes(), profile.len() as u32))).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn rejects_damaged_and_oversized_qt_profiles() {
+        use ParseError::{InvalidVpnContainer, VpnLinkTooLarge};
+        let packed = qt_pack(b"{}", 2);
+        for damaged in [
+            &packed[..packed.len() - 1],
+            &[0, 0, 0][..],
+            &qt_pack(b"{}", 1),
+        ] {
+            assert_eq!(parse_vpn_link(&vpn_url(damaged)), Err(InvalidVpnContainer));
+        }
+        assert_eq!(
+            parse_vpn_link(&vpn_url(&qt_pack(b"{}", MAX_VPN_PROFILE as u32 + 1))),
+            Err(VpnLinkTooLarge)
+        );
+        let bomb = qt_pack(&vec![b' '; MAX_VPN_PROFILE + 2], 1);
+        assert_eq!(parse_vpn_link(&vpn_url(&bomb)), Err(InvalidVpnContainer));
+        assert_eq!(
+            parse_vpn_link(&" ".repeat(MAX_VPN_LINK + 1)),
+            Err(VpnLinkTooLarge)
+        );
+    }
+
+    #[test]
+    fn extracts_structured_awg_fields_and_preserves_obfuscation() {
+        let mut profile = serde_json::json!({"containers":[{"container":"amnezia-awg","awg":{"last_config": {
+            "client_priv_key":"test-private", "client_ip":"192.0.2.2/32", "mtu":1420,
+            "server_pub_key":"test-public", "psk_key":"test-psk", "hostName":"exit.example.net", "port":443,
+            "allowed_ips":["0.0.0.0/0","::/0"], "persistent_keep_alive":"25", "Jc":4,
+            "H1":"12345-12346", "I1":"<b 0xaaff>", "HeaderProtectionKey":"test-header"
+        }}}], "dns1":"192.0.2.53"});
+        let expected = parse_awg_conf("[Interface]\nPrivateKey = test-private\nAddress = 192.0.2.2/32\nMTU = 1420\nDNS = 192.0.2.53\nJc = 4\nH1 = 12345-12346\nI1 = <b 0xaaff>\nHeaderProtectionKey = test-header\n[Peer]\nPublicKey = test-public\nPresharedKey = test-psk\nEndpoint = exit.example.net:443\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25").unwrap();
+        assert_eq!(amnezia_awg_profile(&profile).unwrap(), expected);
+        let mut other = profile["containers"][0].clone();
+        other["container"] = "amnezia-awg-other".into();
+        profile["containers"].as_array_mut().unwrap().push(other);
+        assert_eq!(
+            amnezia_awg_profile(&profile),
+            Err(ParseError::MissingVpnAwgProfile)
+        );
+        profile["defaultContainer"] = "amnezia-awg".into();
+        assert_eq!(amnezia_awg_profile(&profile).unwrap(), expected);
+        profile["containers"][0]["awg"]["last_config"]["client_priv_key"] = "test\nJc = 5".into();
+        assert_eq!(
+            amnezia_awg_profile(&profile),
+            Err(ParseError::InvalidVpnAwgProfile)
+        );
+        assert_eq!(
+            parse_vpn_link(&vpn_url(
+                br#"{"containers":[{"container":"amnezia-wireguard","wireguard":{}}]}"#
+            )),
+            Err(ParseError::MissingVpnAwgProfile)
+        );
+    }
+
     #[test]
     fn parses_reality_link_from_fixture() {
         let path = parse_vless_reality(REALITY_LINK).unwrap();
@@ -787,7 +1068,7 @@ mod tests {
         assert_eq!(path.dns, vec!["1.1.1.1", "8.8.8.8"]);
         assert_eq!(path.mtu, Some(1280));
         assert_eq!(path.allowed_ips.len(), 2);
-        assert_eq!(path.keepalive, Some(25));
+        assert_eq!(path.keepalive, Some(25.into()));
 
         assert_eq!(path.obfuscation.get("Jc").map(String::as_str), Some("4"));
         assert_eq!(path.obfuscation.get("Jmin").map(String::as_str), Some("10"));
@@ -848,6 +1129,25 @@ mod tests {
             parse_awg_conf(&conf).unwrap_err(),
             ParseError::MultiplePeers
         );
+    }
+
+    #[test]
+    fn keepalive_range_survives_conf_and_premium_link_to_setconf() {
+        let conf = AWG_CONF.replace("PersistentKeepalive = 25", "PersistentKeepalive = 25-35");
+        let path = parse_awg_conf(&conf).unwrap();
+        let container = serde_json::json!({"containers": [{"awg": {
+            "last_config": {"config": conf}
+        }}]});
+        let link = vpn_url(container.to_string().as_bytes());
+        assert_eq!(parse_vpn_link(&link).unwrap(), path);
+        assert!(crate::awg::exit_setconf(&path)
+            .lines()
+            .any(|line| line == "PersistentKeepalive = 25-35"));
+        let invalid = conf.replace("25-35", "35-25");
+        assert!(matches!(
+            parse_awg_conf(&invalid),
+            Err(ParseError::InvalidKeepalive(_))
+        ));
     }
 
     #[test]

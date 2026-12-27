@@ -51,6 +51,7 @@ fn sample_state() -> State {
                 reality: None,
                 xhttp: None,
                 awg: Some(parse_awg_conf(AWG_CONF).unwrap()),
+                path_order: None,
             },
             // Выход только с Reality: интерфейса и маршрутизации не требует.
             Exit {
@@ -69,6 +70,7 @@ fn sample_state() -> State {
                 }),
                 xhttp: None,
                 awg: None,
+                path_order: None,
             },
         ],
         pins: vec![],

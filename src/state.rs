@@ -5,7 +5,9 @@
 //! маршрут по умолчанию.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::net::IpAddr;
+use std::str::FromStr;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -104,6 +106,70 @@ pub struct Exit {
     pub xhttp: Option<XhttpPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awg: Option<AwgPath>,
+    /// Очередь приоритета путей выхода; None — порядок по умолчанию
+    /// reality, xhttp, awg (как в рендере). Используется контроллером
+    /// перебора (M6.5) и порядком селекторов балансировщиков.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_order: Option<Vec<PathKind>>,
+}
+
+/// Вид пути выхода.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathKind {
+    Reality,
+    Xhttp,
+    Awg,
+}
+
+impl PathKind {
+    /// Суффикс тега пути (`se-reality` и т.п.).
+    pub fn suffix(self) -> &'static str {
+        match self {
+            PathKind::Reality => "reality",
+            PathKind::Xhttp => "xhttp",
+            PathKind::Awg => "awg",
+        }
+    }
+}
+
+impl Exit {
+    /// Есть ли у выхода такой путь.
+    pub fn has_path(&self, kind: PathKind) -> bool {
+        match kind {
+            PathKind::Reality => self.reality.is_some(),
+            PathKind::Xhttp => self.xhttp.is_some(),
+            PathKind::Awg => self.awg.is_some(),
+        }
+    }
+
+    /// Эффективная очередь путей: path_order (только присутствующие пути)
+    /// либо порядок перечисления по умолчанию.
+    pub fn effective_queue(&self) -> Vec<PathKind> {
+        let default = || {
+            vec![PathKind::Reality, PathKind::Xhttp, PathKind::Awg]
+                .into_iter()
+                .filter(|k| self.has_path(*k))
+                .collect()
+        };
+        match &self.path_order {
+            None => default(),
+            Some(order) => {
+                let mut queue: Vec<PathKind> = order
+                    .iter()
+                    .copied()
+                    .filter(|k| self.has_path(*k))
+                    .collect();
+                // порядок валидирован, но defense-in-depth: не теряем пути
+                for kind in default() {
+                    if !queue.contains(&kind) {
+                        queue.push(kind);
+                    }
+                }
+                queue
+            }
+        }
+    }
 }
 
 /// Режим выбора протокола выхода.
@@ -173,10 +239,77 @@ pub struct AwgPath {
     #[serde(default)]
     pub allowed_ips: Vec<IpNet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keepalive: Option<u16>,
+    pub keepalive: Option<AwgKeepalive>,
     /// Параметры обфускации 3.1 байт-в-байт, например Jc/Jmin/S1/H1.
     #[serde(default)]
     pub obfuscation: BTreeMap<String, String>,
+}
+
+/// Фиксированный интервал или диапазон keepalive в секундах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AwgKeepalive(u16, Option<u16>);
+
+impl From<u16> for AwgKeepalive {
+    fn from(value: u16) -> Self {
+        Self(value, None)
+    }
+}
+
+impl FromStr for AwgKeepalive {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let error = "ожидается число u16 или диапазон min-max с положительными границами";
+        let Some((min, max)) = value.split_once('-') else {
+            return value.parse::<u16>().map(Self::from).map_err(|_| error);
+        };
+        let min = min.parse::<u16>().map_err(|_| error)?;
+        let max = max.parse::<u16>().map_err(|_| error)?;
+        if min == 0 || min > max {
+            return Err(error);
+        }
+        Ok(Self(min, Some(max)))
+    }
+}
+
+impl fmt::Display for AwgKeepalive {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.1 {
+            Some(max) => write!(out, "{}-{max}", self.0),
+            None => write!(out, "{}", self.0),
+        }
+    }
+}
+
+impl Serialize for AwgKeepalive {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.1.is_some() {
+            serializer.collect_str(self)
+        } else {
+            serializer.serialize_u16(self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AwgKeepalive {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Fixed(u16),
+            Range(String),
+        }
+
+        match Value::deserialize(deserializer)? {
+            Value::Fixed(value) => Ok(value.into()),
+            Value::Range(value) if value.contains('-') => {
+                value.parse().map_err(serde::de::Error::custom)
+            }
+            Value::Range(_) => Err(serde::de::Error::custom(
+                "ожидается число или строка min-max",
+            )),
+        }
+    }
 }
 
 /// Строгий пин домена на конкретный выход.
@@ -286,6 +419,10 @@ pub enum StateError {
     EmptyPinDomain,
     #[error("пин для домена `{0}` уже существует")]
     DuplicatePin(String),
+    #[error("выход `{name}`: path_order ссылается на отсутствующий путь `{path}`")]
+    PathOrderMissing { name: String, path: &'static str },
+    #[error("выход `{name}`: path_order содержит дубль пути `{path}`")]
+    PathOrderDuplicate { name: String, path: &'static str },
     #[error("пин для домена `{0}` не найден")]
     PinNotFound(String),
     #[error("пин ссылается на несуществующий выход `{0}`")]
@@ -556,6 +693,24 @@ impl Exit {
             path.validate(&self.name)?;
         }
 
+        if let Some(order) = &self.path_order {
+            let mut seen: HashSet<PathKind> = HashSet::new();
+            for kind in order {
+                if !self.has_path(*kind) {
+                    return Err(StateError::PathOrderMissing {
+                        name: self.name.clone(),
+                        path: kind.suffix(),
+                    });
+                }
+                if !seen.insert(*kind) {
+                    return Err(StateError::PathOrderDuplicate {
+                        name: self.name.clone(),
+                        path: kind.suffix(),
+                    });
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -674,7 +829,7 @@ mod tests {
             dns: vec!["1.1.1.1".to_string()],
             mtu: Some(1280),
             allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
-            keepalive: Some(25),
+            keepalive: Some(25.into()),
             obfuscation: BTreeMap::from([
                 ("Jc".to_string(), "4".to_string()),
                 ("Jmin".to_string(), "10".to_string()),
@@ -691,6 +846,7 @@ mod tests {
             reality: Some(reality_path()),
             xhttp: Some(xhttp_path()),
             awg: Some(awg_path()),
+            path_order: None,
         }
     }
 
@@ -740,6 +896,67 @@ mod tests {
                 timeout: "10s".to_string(),
             },
             default_route: DefaultRoute::Balancer,
+        }
+    }
+
+    #[test]
+    fn path_order_validation_and_effective_queue() {
+        let mut state = sample_state();
+        {
+            let exit = state.exits.first_mut().unwrap();
+            exit.reality = None;
+        }
+        state.exits[0].path_order = Some(vec![PathKind::Reality]);
+        assert!(matches!(
+            state.validate(),
+            Err(StateError::PathOrderMissing { .. })
+        ));
+        state.exits[0].path_order = Some(vec![PathKind::Awg, PathKind::Awg]);
+        assert!(matches!(
+            state.validate(),
+            Err(StateError::PathOrderDuplicate { .. })
+        ));
+        state.exits[0].path_order = Some(vec![PathKind::Awg, PathKind::Xhttp]);
+        state.validate().unwrap();
+        assert_eq!(
+            state.exits[0].effective_queue(),
+            vec![PathKind::Awg, PathKind::Xhttp]
+        );
+        state.exits[0].path_order = None;
+        assert_eq!(
+            state.exits[0].effective_queue(),
+            vec![PathKind::Xhttp, PathKind::Awg]
+        );
+    }
+
+    #[test]
+    fn state_without_path_order_deserializes() {
+        let json = sample_state().to_json().unwrap();
+        assert!(!json.contains("path_order"));
+        let state = State::from_json(&json).unwrap();
+        assert_eq!(state.exits[0].path_order, None);
+        let back = state.to_json().unwrap();
+        assert!(!back.contains("path_order"));
+    }
+
+    #[test]
+    fn awg_keepalive_json_preserves_number_and_range() {
+        for json in ["0", "25", "\"25-35\""] {
+            let keepalive: AwgKeepalive = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&keepalive).unwrap(), json);
+        }
+        for json in [
+            "65536",
+            "\"35-25\"",
+            "\"0-35\"",
+            "\"25-65536\"",
+            "\"25-\"",
+            "\"25\"",
+        ] {
+            assert!(
+                serde_json::from_str::<AwgKeepalive>(json).is_err(),
+                "{json}"
+            );
         }
     }
 

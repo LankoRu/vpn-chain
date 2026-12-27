@@ -55,6 +55,7 @@ fn sample_state() -> State {
             }),
             xhttp: None,
             awg: None,
+            path_order: None,
         }],
         pins: vec![],
         custom_direct: vec![],

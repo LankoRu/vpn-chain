@@ -5,7 +5,9 @@
 //! systemd в тестах не участвуют.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -270,6 +272,75 @@ fn exit_add_without_paths_fails() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("ни один путь"));
+}
+
+#[test]
+fn fallback_run_once_is_smoke_safe_without_xray() {
+    let dir = TempDir::new("fallback-once");
+    let state = init_state(&dir);
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let result = run_cli(
+        &[
+            "vpn-chain",
+            "--state",
+            state.to_str().unwrap(),
+            "fallback",
+            "run",
+            "--once",
+            "--xray",
+            "/nonexistent-xray-binary",
+        ],
+        &restarts,
+    );
+    // нет xray и SOCKS: пробы падают, override не выставить — но и падать нечем.
+    result.expect("fallback run --once завершается без паники");
+    assert_eq!(restarts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn exit_add_premium_from_stdin_does_not_log_secrets_or_write_on_error() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    let dir = TempDir::new("premium-stdin");
+    let state = init_state(&dir);
+    let original = fs::read(&state).unwrap();
+    let mut profile = serde_json::json!({"containers": [{"container":"amnezia-awg", "awg": {
+        "last_config": {"config":AWG_CONF}
+    }}]});
+    let test = |profile: &serde_json::Value| {
+        let link = format!("vpn://{}", URL_SAFE_NO_PAD.encode(profile.to_string()));
+        let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_vpn-chain"))
+            .arg("--state")
+            .arg(&state)
+            .args(["exit", "add", "premium", "--force", "awg", "--awg", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{link}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains("vpn://ey"));
+            assert!(!text.contains(&link));
+            assert!(!text.contains("test-secret-value"));
+        }
+        output
+    };
+    let config = &mut profile["containers"][0]["awg"]["last_config"]["config"];
+    *config = "[Interface]\n[test-secret-value]".into();
+    assert!(!test(&profile).status.success());
+    assert_eq!(fs::read(&state).unwrap(), original);
+
+    profile["containers"][0]["awg"]["last_config"]["config"] = AWG_CONF.into();
+    assert!(test(&profile).status.success());
+    let decoded = vpn_chain::cli::load_state(&state).unwrap();
+    assert_eq!(decoded.exits[0].name, "premium");
+    assert_eq!(
+        decoded.exits[0].awg,
+        Some(vpn_chain::parsers::parse_awg_conf(AWG_CONF).unwrap())
+    );
 }
 
 #[test]

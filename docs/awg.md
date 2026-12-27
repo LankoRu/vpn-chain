@@ -46,6 +46,22 @@ meta mark 1 accept   # в цепочке input — ОБЯЗАТЕЛЬНО
 Правило `input mark 1 accept` обязательно: без него TPROXY-пакеты с
 dport ≠ 443 дропаются input-хуком.
 
+## Импорт ссылки Amnezia Premium
+
+Если ссылка `vpn://` содержит полный профиль AmneziaWG, передайте её через stdin,
+чтобы не оставлять ссылку в аргументах процесса. Например, в Bash:
+
+```bash
+read -rsp 'Ссылка vpn://: ' link; printf '\n'
+printf '%s\n' "$link" | vpn-chain --state /etc/vpn-chain/state.json \
+  exit add premium --force awg --awg -
+unset link
+```
+
+Запускайте с правом записи в `state.json`. Команда только добавляет новый выход
+в состояние, не поднимает туннель и не перезапускает Xray. Если ссылка не содержит
+полного профиля, экспортируйте клиентский `.conf` и передайте путь в `--awg`.
+
 ## Команды
 
 ```

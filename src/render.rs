@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::state::{DefaultRoute, Exit, ForceMode, RealityPath, State, StateError, XhttpPath};
+use crate::state::{DefaultRoute, ForceMode, PathKind, RealityPath, State, StateError, XhttpPath};
 
 /// Списки доменов/подсетей для роутинга (загрузчик списков — веха M2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +54,7 @@ const API_TAG: &str = "api";
 const DIRECT_TAG: &str = "direct";
 const BLOCK_TAG: &str = "block";
 const DNS_OUTBOUND_TAG: &str = "dns-out";
-const GLOBAL_BALANCER_TAG: &str = "bal-auto";
+pub(crate) const GLOBAL_BALANCER_TAG: &str = "bal-auto";
 
 /// Порт dokodemo-door tproxy-инбаунда (nftables перенаправляет сюда AWG-подсеть).
 /// Общий с awg_apply: nft tproxy обязан целиться в тот же порт.
@@ -90,12 +90,14 @@ pub fn render_value(state: &State, lists: &Lists) -> Result<Value, RenderError> 
     let mut probe_subjects = Vec::new();
     let mut global_selector = Vec::new();
     let mut socks_rules = Vec::new();
-    let mut socks_port = SOCKS_PORT_BASE;
+
+    let plan = probe_plan(state)?;
 
     for exit in &state.exits {
         let mut exit_selector = Vec::new();
-        for kind in present_paths(exit) {
-            let tag = path_tag(&exit.name, kind);
+        for path in plan.iter().filter(|p| p.exit == exit.name) {
+            let kind = path.kind;
+            let tag = path.tag.clone();
             outbounds.push(match kind {
                 PathKind::Reality => {
                     reality_outbound(&tag, exit.reality.as_ref().expect("путь проверен наличием"))
@@ -112,15 +114,14 @@ pub fn render_value(state: &State, lists: &Lists) -> Result<Value, RenderError> 
                 exit_selector.push(tag.clone());
                 global_selector.push(tag.clone());
             }
-            // Тестовый SOCKS на путь: строго 127.0.0.1, свой порт на каждый путь.
+            // Тестовый SOCKS на путь: строго 127.0.0.1, порт из общего плана.
             let socks_tag = format!("socks-{tag}");
-            inbounds.push(socks_inbound(&socks_tag, socks_port));
+            inbounds.push(socks_inbound(&socks_tag, path.socks_port));
             socks_rules.push(json!({
                 "type": "field",
                 "inboundTag": [socks_tag],
                 "outboundTag": tag,
             }));
-            socks_port = next_socks_port(socks_port)?;
         }
         balancers.push(json!({
             "tag": exit_balancer_tag(&exit.name),
@@ -166,7 +167,10 @@ pub fn render_value(state: &State, lists: &Lists) -> Result<Value, RenderError> 
         "routing": routing,
         "dns": {"servers": [RU_RESOLVER]},
         "stats": {},
-        "api": {"tag": API_TAG, "services": ["HandlerService", "StatsService", "LoggerService"]},
+        "api": {
+            "tag": API_TAG,
+            "services": ["HandlerService", "StatsService", "LoggerService", "RoutingService"]
+        },
         "policy": {
             "levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}},
             "system": {
@@ -191,21 +195,40 @@ pub fn render_value(state: &State, lists: &Lists) -> Result<Value, RenderError> 
     Ok(config)
 }
 
-/// Вид пути выхода; порядок перечисления задаёт порядок рендера.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathKind {
-    Reality,
-    Xhttp,
-    Awg,
+/// Детерминированный план проб: путь → тег → порт тестового SOCKS.
+/// Рендер и контроллер перебора используют один и тот же порядок,
+/// расхождение нумерации портов невозможно.
+pub fn probe_plan(state: &State) -> Result<Vec<ProbePath>, RenderError> {
+    state.validate()?;
+    let mut plan = Vec::new();
+    let mut socks_port = SOCKS_PORT_BASE;
+    for exit in &state.exits {
+        for kind in exit.effective_queue() {
+            plan.push(ProbePath {
+                exit: exit.name.clone(),
+                kind,
+                tag: path_tag(&exit.name, kind),
+                socks_port,
+            });
+            socks_port = next_socks_port(socks_port)?;
+        }
+    }
+    Ok(plan)
 }
 
-impl PathKind {
-    fn suffix(self) -> &'static str {
-        match self {
-            PathKind::Reality => "reality",
-            PathKind::Xhttp => "xhttp",
-            PathKind::Awg => "awg",
-        }
+/// Путь выхода с детерминированным портом тестового SOCKS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbePath {
+    pub exit: String,
+    pub kind: PathKind,
+    pub tag: String,
+    pub socks_port: u16,
+}
+
+impl ProbePath {
+    /// Тег балансировщика своего выхода.
+    pub fn balancer_tag(&self) -> String {
+        exit_balancer_tag(&self.exit)
     }
 }
 
@@ -215,20 +238,6 @@ fn path_tag(exit_name: &str, kind: PathKind) -> String {
 
 fn exit_balancer_tag(exit_name: &str) -> String {
     format!("bal-{exit_name}")
-}
-
-fn present_paths(exit: &Exit) -> Vec<PathKind> {
-    let mut kinds = Vec::new();
-    if exit.reality.is_some() {
-        kinds.push(PathKind::Reality);
-    }
-    if exit.xhttp.is_some() {
-        kinds.push(PathKind::Xhttp);
-    }
-    if exit.awg.is_some() {
-        kinds.push(PathKind::Awg);
-    }
-    kinds
 }
 
 fn force_allows(force: ForceMode, kind: PathKind) -> bool {
@@ -546,7 +555,7 @@ impl Lists {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AwgInbound, AwgPath, Entrance, Pin, Probes, RealityInbound, User};
+    use crate::state::{AwgInbound, AwgPath, Entrance, Exit, Pin, Probes, RealityInbound, User};
 
     fn sample_state() -> State {
         State {
@@ -610,9 +619,10 @@ mod tests {
                         dns: vec![],
                         mtu: Some(1280),
                         allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
-                        keepalive: Some(25),
+                        keepalive: Some(25.into()),
                         obfuscation: Default::default(),
                     }),
+                    path_order: None,
                 },
                 Exit {
                     name: "nl".to_string(),
@@ -632,6 +642,7 @@ mod tests {
                         short_id: String::new(),
                     }),
                     awg: None,
+                    path_order: None,
                 },
             ],
             pins: vec![Pin {
@@ -863,6 +874,44 @@ mod tests {
             assert_eq!(rules(&config)[index]["outboundTag"], tag);
         }
         assert_eq!(ports.len(), 4);
+    }
+
+    #[test]
+    fn api_services_include_routing_for_override() {
+        let config = render_value(&sample_state(), &sample_lists()).unwrap();
+        assert!(has_str(&config["api"]["services"], "RoutingService"));
+    }
+
+    #[test]
+    fn probe_plan_ports_match_rendered_socks_inbounds() {
+        let state = sample_state();
+        let plan = probe_plan(&state).unwrap();
+        let config = render_value(&state, &sample_lists()).unwrap();
+        for (expected, path) in (SOCKS_PORT_BASE..).zip(plan.iter()) {
+            let inbound = inbound(&config, &format!("socks-{}", path.tag));
+            assert_eq!(inbound["port"], expected);
+            assert_eq!(path.socks_port, expected);
+        }
+    }
+
+    #[test]
+    fn path_order_reorders_selectors_and_probe_ports() {
+        let mut state = sample_state();
+        state.exits[0].path_order = Some(vec![PathKind::Awg, PathKind::Xhttp, PathKind::Reality]);
+        state.validate().unwrap();
+        let config = render_value(&state, &sample_lists()).unwrap();
+        let balancers = config["routing"]["balancers"].as_array().unwrap();
+        let bal_se = balancers.iter().find(|b| b["tag"] == "bal-se").unwrap();
+        assert_eq!(
+            bal_se["selector"],
+            json!(["se-awg", "se-xhttp", "se-reality"])
+        );
+        let plan = probe_plan(&state).unwrap();
+        assert_eq!(plan[0].tag, "se-awg");
+        assert_eq!(plan[0].socks_port, SOCKS_PORT_BASE);
+        // Порт awg-пути в рендере совпадает с планом.
+        let inbound = inbound(&config, "socks-se-awg");
+        assert_eq!(inbound["port"], SOCKS_PORT_BASE);
     }
 
     #[test]

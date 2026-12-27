@@ -54,7 +54,7 @@ fn awg_path(host: &str) -> AwgPath {
         dns: vec![],
         mtu: Some(1280),
         allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
-        keepalive: Some(25),
+        keepalive: Some(25.into()),
         obfuscation: Default::default(),
     }
 }
@@ -105,6 +105,7 @@ fn full_exit(name: &str, fwmark: u32) -> Exit {
         reality: Some(reality_path(&format!("{name}.example.net"))),
         xhttp: Some(xhttp_path(&format!("{name}.example.net"))),
         awg: Some(awg_path(&format!("{name}.example.net"))),
+        path_order: None,
     }
 }
 
@@ -139,6 +140,7 @@ fn matrix() -> Vec<(&'static str, State)> {
         reality: Some(reality_path("se.example.net")),
         xhttp: None,
         awg: None,
+        path_order: None,
     }];
     cases.push(("один выход, только reality, force", reality_only));
 
@@ -165,6 +167,7 @@ fn matrix() -> Vec<(&'static str, State)> {
         reality: None,
         xhttp: None,
         awg: Some(awg_path("se.example.net")),
+        path_order: None,
     }];
     cases.push(("один выход, только awg, force", awg_only));
 
@@ -176,6 +179,7 @@ fn matrix() -> Vec<(&'static str, State)> {
         reality: None,
         xhttp: Some(xhttp_path("nl.example.net")),
         awg: None,
+        path_order: None,
     }];
     xhttp_only.pins = vec![Pin {
         domain: "pinned.example.org".to_string(),

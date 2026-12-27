@@ -626,6 +626,7 @@ mod tests {
             reality: None,
             xhttp: None,
             awg: None,
+            path_order: None,
         };
         assert_eq!(exit_interface(&exit).unwrap(), "awg-se");
         // awg- + 12 символов = 16 > 15.
