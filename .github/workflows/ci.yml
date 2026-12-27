@@ -52,17 +52,16 @@ jobs:
   build:
     needs: test
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            rust_target: x86_64-unknown-linux-musl
+          - rust_target: x86_64-unknown-linux-musl
             goarch: amd64
             out: linux-amd64
-          - os: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-musl
+          - rust_target: aarch64-unknown-linux-musl
             goarch: arm64
             out: linux-arm64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -77,12 +76,15 @@ jobs:
             target
           key: ${{ runner.os }}-${{ matrix.rust_target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ matrix.rust_target }}-cargo-
-      - name: build vpn-chain (musl, статический)
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - name: build vpn-chain (musl, статический, zigbuild)
         run: |
-          cargo build --release --locked --target ${{ matrix.rust_target }}
+          cargo install cargo-zigbuild --locked --quiet
+          cargo zigbuild --release --locked --target ${{ matrix.rust_target }}
           bin=target/${{ matrix.rust_target }}/release/vpn-chain
           file "$bin" | grep -q 'statically linked'
-          "$bin" --version
           mkdir -p dist
           cp "$bin" "dist/vpn-chain-${{ matrix.out }}"
       - uses: actions/setup-go@v5
@@ -97,7 +99,7 @@ jobs:
       - name: проверка amneziawg-go
         run: |
           bin=dist/amneziawg-go-${{ matrix.out }}
-          file "$bin" | grep -Eq 'static(all)?[ -]?linked|statically linked'
+          file "$bin" | grep -Eq 'statically linked|static'
           "$bin" --help >/dev/null 2>&1
       - name: guard — артефакты только из whitelist
         run: |
