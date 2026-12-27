@@ -7,7 +7,7 @@
 # Использование:
 #   scripts/deploy-exit.sh EXIT_DOMAIN --ru-domain RU_DOMAIN --ru-ip RU_IP \
 #       [--tg-user chain-ru --tg-secret 32hex] [--sni MASK] [--no-telemt] \
-#       [--ssh-user root]
+#       [--ssh-user root] [--ru-host root@RU] [--exit-name se]
 # Идемпотентен: готовые конфиги не затирает, повторный запуск = донастройка.
 # Секреты генерируются/хранятся только на сервере (0600); stdout — публичные
 # значения. В репозиторий адреса/секреты не попадают.
@@ -23,6 +23,8 @@ SNI=www.gstatic.com
 TG_USER=""
 TG_SECRET=""
 WITH_TELEMT=1
+RU_HOST=""
+EXIT_NAME=""
 # Внутренние порты (наружу не публикуются).
 XRAY_PORT=10090
 WEB_PORT=18080
@@ -45,6 +47,8 @@ while [ $# -gt 0 ]; do
         --tg-user) TG_USER=${2:?}; shift 2 ;;
         --tg-secret) TG_SECRET=${2:?}; shift 2 ;;
         --no-telemt) WITH_TELEMT=0; shift ;;
+        --ru-host) RU_HOST=${2:?}; shift 2 ;;
+        --exit-name) EXIT_NAME=${2:?}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         --*) die "неизвестный флаг $1" ;;
         *) [ -z "$EXIT_DOMAIN" ] && EXIT_DOMAIN=$1 || die "лишний аргумент: $1"; shift ;;
@@ -59,6 +63,14 @@ is_ipv4() { grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' <<< "$1"; }
 is_user() { grep -Eq '^[a-z][a-z0-9_-]{0,30}$' <<< "$1"; }
 is_domain "$EXIT_DOMAIN" || die "плохой домен выхода: $EXIT_DOMAIN"
 is_domain "$SNI" || die "плохая SNI-маска"
+if [ -n "$RU_HOST" ]; then
+    RU_HOST=${RU_HOST#ssh://}
+    ruh=${RU_HOST#*@}
+    is_domain "$ruh" || is_ipv4 "$ruh" || die "плохой --ru-host: $RU_HOST"
+    is_user "${RU_HOST%%@$ruh}" || die "плохой пользователь в --ru-host"
+fi
+[ -n "$EXIT_NAME" ] || EXIT_NAME=${EXIT_DOMAIN%%.*}
+grep -Eq '^[a-z][a-z0-9_-]{0,30}$' <<< "$EXIT_NAME" || die "--exit-name: только [a-z0-9_-], начинаясь с буквы (получено $EXIT_NAME)"
 if [ "$WITH_TELEMT" = 1 ]; then
     is_domain "$RU_DOMAIN" && is_ipv4 "$RU_IP" || die "для telemt нужны --ru-domain и --ru-ip (или --no-telemt)"
     if [ -n "$TG_USER" ]; then
@@ -397,4 +409,75 @@ echo "прикрытие через 443 (self-loopback): HTTP $code"
 [ -f /root/vpn-chain-exit.link ] && echo "готово: ссылка выхода в /root/vpn-chain-exit.link"
 STAGE6
 
-log "Далее: подключи выход на RU (docs/exit-deploy.md §6: exit add --vless … , render, vpn-chain-test) и переключи TG WEB (runbook §7)."
+# ---------------------------------------------------------------- stage 7
+if [ -n "$RU_HOST" ]; then
+    log "7. Регистрация выхода на RU ($RU_HOST)"
+    RS=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 "$RU_HOST")
+    "${RS[@]}" 'true' || die "нет ssh на $RU_HOST — регистрация невозможна (сам выход готов)"
+    RU_EGRESS=$("${RS[@]}" 'curl -4fsS --max-time 8 https://api.ipify.org || curl -4fsS --max-time 8 https://checkip.amazonaws.com' | tr -cd '0-9.')
+    [ -n "$RU_EGRESS" ] || die "не удалось узнать egress IP RU"
+    CONTROL_PUB=$("${RS[@]}" env DOMAIN="$EXIT_DOMAIN" SUSER="$SSH_USER" 'bash -s' <<'STAGE7C'
+set -e
+umask 077
+mkdir -p /root/.ssh; touch /root/.ssh/config; chmod 600 /root/.ssh/config
+[ -f /root/.ssh/vpn_chain_control ] || ssh-keygen -t ed25519 -N "" -C vpn-chain-control -f /root/.ssh/vpn_chain_control >/dev/null
+if ! grep -q "vpn_chain_control" /root/.ssh/config; then
+    {
+        echo ""
+        echo "Host $DOMAIN"
+        echo "    User $SUSER"
+        echo "    IdentityFile /root/.ssh/vpn_chain_control"
+        echo "    IdentitiesOnly yes"
+    } >> /root/.ssh/config
+fi
+cat /root/.ssh/vpn_chain_control.pub
+STAGE7C
+)
+    [ -n "$CONTROL_PUB" ] || die "пустой публичный ключ управления"
+    "${SSH[@]}" env CONTROL_PUB="$CONTROL_PUB" FROM_IP="$RU_EGRESS" 'bash -s' <<'STAGE7K'
+set -e
+mkdir -p /root/.ssh; chmod 700 /root/.ssh; touch /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys
+grep -qF "vpn-chain-control" /root/.ssh/authorized_keys || printf 'from="%s" %s\n' "$FROM_IP" "$CONTROL_PUB" >> /root/.ssh/authorized_keys
+echo "ключ управления добавлен (from=$FROM_IP)"
+STAGE7K
+    LINK=$("${SSH[@]}" 'cat /root/vpn-chain-exit.link')
+    [ -n "$LINK" ] || die "на выходе нет /root/vpn-chain-exit.link"
+    # ссылка уходит на RU по stdin (не через argv/env локального процесса)
+    printf '%s\n' "$LINK" | "${RS[@]}" 'umask 077; cat > /run/vpn-chain-register-link'
+    "${RS[@]}" env NAME="$EXIT_NAME" DOMAIN="$EXIT_DOMAIN" 'bash -s' <<'STAGE7R'
+set -e
+cd /etc/vpn-chain
+if vpn-chain --state state.json exit list | grep -q "^$NAME[[:space:]]"; then
+    echo "выход $NAME уже зарегистрирован — exit add пропущен"
+    rm -f /run/vpn-chain-register-link
+else
+    # ссылка лежала в файле 0600 на самом RU
+    LINK=$(cat /run/vpn-chain-register-link)
+    rm -f /run/vpn-chain-register-link
+    vpn-chain --state state.json exit add "$NAME" --force reality --vless "$LINK"
+    vpn-chain --state state.json render --config xray.json --unit vpn-chain-xray.service --lists lists.json
+fi
+# recover.json: ssh_hosts/public_urls (jq-мердж, файл 0600)
+umask 077
+touch recover.json; [ -s recover.json ] || echo '{"exits":{},"ssh_hosts":{},"public_urls":{}}' > recover.json
+t=$(mktemp .recover.XXXXXX)
+jq --arg n "$NAME" --arg h "root@$DOMAIN" --arg u "https://$DOMAIN/" '
+  (.ssh_hosts // {}) as $sh | (.public_urls // {}) as $pu
+  | .ssh_hosts = ($sh + {($n): $h}) | .public_urls = ($pu + {($n): $u})' recover.json > "$t"
+mv -fT -- "$t" recover.json
+# проверка пути с ретраем (после render софт-порты поднимаются не мгновенно)
+ok=""
+for i in 1 2 3; do
+    sleep 5
+    code=$(curl -s --noproxy '' --proxy "socks5h://127.0.0.1:$(jq -er --arg n "socks-$NAME-reality" '.inbounds[]|select(.tag==$n)|.port' xray.json)" --max-time 10 -o /dev/null -w '%{http_code}' https://api.openai.com/v1/models || echo 000)
+    [ "$code" = 401 ] || [ "$code" = 200 ] && { ok=$code; break; }
+done
+if [ -z "$ok" ]; then
+    echo "ОШИБКА: путь $NAME не отвечает через тестовый SOCKS (последний код $code)"; exit 1
+fi
+echo "выход $NAME зарегистрирован, проба: HTTP $ok"
+STAGE7R
+    log "регистрация завершена"
+else
+    log "Далее: подключи выход на RU (docs/exit-deploy.md §6: exit add --vless … , render, vpn-chain-test) и переключи TG WEB (runbook §7)."
+fi
