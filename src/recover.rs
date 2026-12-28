@@ -429,6 +429,44 @@ const SNI_POOL: [&str; 6] = [
     "www.apple.com",
 ];
 
+/// Полный объект для `POST inbounds/update`: поля строки панели как есть,
+/// settings/sniffing — JSON-строками (биндинг 3x-ui требует полный `model.Inbound`),
+/// streamSettings — подменённый.
+pub(crate) fn build_update_body(
+    row: &serde_json::Value,
+    stream: &serde_json::Value,
+) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    for key in [
+        "id",
+        "up",
+        "port",
+        "protocol",
+        "listen",
+        "tag",
+        "remark",
+        "enable",
+        "expiry",
+        "additionalNotes",
+        "clientIps",
+    ] {
+        if let Some(v) = row.get(key).filter(|v| !v.is_null()) {
+            body.insert(key.to_string(), v.clone());
+        }
+    }
+    for key in ["settings", "sniffing"] {
+        let v = crate::provision::nested_json(row, key);
+        if !v.is_null() {
+            body.insert(key.to_string(), serde_json::Value::String(v.to_string()));
+        }
+    }
+    body.insert(
+        "streamSettings".to_string(),
+        serde_json::Value::String(stream.to_string()),
+    );
+    serde_json::Value::Object(body)
+}
+
 impl XuiRotator {
     fn chain_inbound(&mut self, remark: &str) -> Result<(i64, serde_json::Value), String> {
         let list = crate::provision::list_inbounds(&*self.runner, &self.creds)?;
@@ -443,14 +481,47 @@ impl XuiRotator {
         Ok((id, inbound))
     }
 
-    fn update_inbound(&mut self, id: i64, patch: serde_json::Value) -> Result<(), String> {
-        let body = patch.to_string();
+    fn update_inbound(
+        &mut self,
+        id: i64,
+        row: &serde_json::Value,
+        stream: &serde_json::Value,
+    ) -> Result<(), String> {
+        let body = build_update_body(row, stream).to_string();
         crate::provision::api(
             &*self.runner,
             &self.creds,
             "POST",
             &format!("/inbounds/update/{id}"),
             Some(&body),
+        )
+        .map(|_| ())
+    }
+
+    /// Обновляет маркерный блок SNI-карты nginx выхода (новый reality sni +
+    /// существующий xhttp, если есть). Ошибка — сигнал оператору: панель уже
+    // применяла конфиг, откатывать ротацию опаснее, чем довести карту вручную.
+    fn sync_sni_map(&mut self, reality_sni: &str, reality_port: u16) -> Result<(), String> {
+        let mut markers = BTreeMap::from([(
+            reality_sni.to_string(),
+            format!("vpn_chain_r{reality_port}"),
+        )]);
+        if let Ok((_, x)) = self.chain_inbound("vpn-chain-xhttp") {
+            let stream = crate::provision::nested_json(&x, "streamSettings");
+            if let Some(sni) = stream["realitySettings"]["serverNames"][0].as_str() {
+                let port = x
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                markers.insert(sni.to_string(), format!("vpn_chain_x{port}"));
+            }
+        }
+        let script = crate::provision::nginx_map_script(&markers, crate::provision::SNI_MAP_PATH);
+        crate::provision::ssh(&*self.runner, &self.creds.host, &script)?;
+        crate::provision::ssh(
+            &*self.runner,
+            &self.creds.host,
+            "nginx -t && systemctl reload nginx",
         )
         .map(|_| ())
     }
@@ -488,15 +559,17 @@ impl Rotator for XuiRotator {
                     .ok_or("нет свободных SNI-доноров")?;
                 let mut patch = stream.clone();
                 patch["realitySettings"]["serverNames"] = serde_json::json!([next]);
-                // shortcut: 3x-ui update ждёт полный объект инбаунда; отправляем
-                // id+streamSettings — проверялось живьём только на SE-подобных
-                // панелях, при смене версии сверять по task 4.2.
-                self.update_inbound(
-                    id,
-                    serde_json::json!({ "id": id, "streamSettings": patch.to_string() }),
-                )?;
+                self.update_inbound(id, &inbound, &patch)?;
+                let port = inbound
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u16;
+                let mut log = format!("reality sni: {current} -> {next}");
+                if let Err(e) = self.sync_sni_map(next, port) {
+                    log.push_str(&format!("; ВНИМАНИЕ: SNI-карта не обновлена: {e}"));
+                }
                 Ok(RotationInfo {
-                    log: format!("reality sni: {current} -> {next}"),
+                    log,
                     reality_sni: Some(next.to_string()),
                     ..Default::default()
                 })
@@ -508,10 +581,7 @@ impl Rotator for XuiRotator {
                 let mut patch = stream.clone();
                 let new_path = format!("/{}", uuid_simple());
                 patch["xhttpSettings"]["path"] = serde_json::json!(new_path);
-                self.update_inbound(
-                    id,
-                    serde_json::json!({ "id": id, "streamSettings": patch.to_string() }),
-                )?;
+                self.update_inbound(id, &inbound, &patch)?;
                 Ok(RotationInfo {
                     log: format!("xhttp path -> {new_path}"),
                     xhttp_path: Some(new_path),
@@ -527,10 +597,7 @@ impl Rotator for XuiRotator {
                 let mut patch = stream.clone();
                 patch["realitySettings"]["privateKey"] = serde_json::json!(priv_key);
                 patch["realitySettings"]["shortIds"] = serde_json::json!([sid]);
-                self.update_inbound(
-                    id,
-                    serde_json::json!({ "id": id, "streamSettings": patch.to_string() }),
-                )?;
+                self.update_inbound(id, &inbound, &patch)?;
                 Ok(RotationInfo {
                     log: format!("reality rekeyed: sid={sid}"),
                     reality_pbk: Some(pub_key),
@@ -599,6 +666,8 @@ pub fn cycle(
             return out;
         }
     };
+    // Проход 1: диагностика всех выходов (до любых действий).
+    let mut evals: Vec<(String, Diagnosis)> = Vec::new();
     for exit in &state.exits {
         let ports: Vec<(PathKind, u16)> = plan
             .iter()
@@ -611,7 +680,42 @@ pub fn cycle(
         let signals = diagnostics.signals(&exit.name, &ports);
         let diagnosis = classify(&signals);
         out.diagnoses.insert(exit.name.clone(), diagnosis);
-        let entry = file.entry(&exit.name, now);
+        evals.push((exit.name.clone(), diagnosis));
+    }
+    // Гейт массовой деградации: все выходы плохие одновременно — признак
+    // сбоя канала RU, а не целей; ротация бессмысленна и вредна.
+    let bad = evals
+        .iter()
+        .filter(|(_, d)| !matches!(d, Diagnosis::Ok | Diagnosis::NetworkDown))
+        .count();
+    let mass_gate = evals.len() >= 2 && bad == evals.len();
+    // Проход 2: действия.
+    for (name, diagnosis) in evals {
+        let exit = state
+            .exits
+            .iter()
+            .find(|e| e.name == name)
+            .expect("известный выход");
+        let entry = file.entry(&name, now);
+        if mass_gate && !matches!(diagnosis, Diagnosis::Ok | Diagnosis::NetworkDown) {
+            let was = entry.last_diag.clone().unwrap_or_default();
+            entry.state = if entry.state == RecoverState::Healthy {
+                RecoverState::Degraded
+            } else {
+                entry.state
+            };
+            entry.last_diag = Some("mass-degradation (ротация приостановлена)".to_string());
+            if !was.starts_with("mass-degradation") {
+                out.actions.push(Action {
+                    exit: name.clone(),
+                    summary: "все выходы деградировали одновременно — деград канала RU, ротация приостановлена".to_string(),
+                });
+                notify(&format!(
+                    "recover: массовая деградация выходов ({name} и др.) — проверьте канал RU, ротация приостановлена"
+                ));
+            }
+            continue;
+        }
 
         match diagnosis {
             Diagnosis::Ok => {
@@ -1181,6 +1285,154 @@ mod tests {
             .iter()
             .any(|a| a.summary.contains("state/render не удалось")));
         assert_eq!(file.exits["se"].steps_today, 1);
+    }
+
+    #[test]
+    fn update_body_is_full_inbound_with_patched_stream() {
+        let row = serde_json::json!({
+            "id": 7, "up": "", "port": 10090, "protocol": "vless",
+            "listen": "127.0.0.1", "tag": "chain-reality", "remark": "vpn-chain-reality",
+            "enable": true, "expiry": 0, "clientIps": [],
+            "settings": "{\"clients\":[{\"email\":\"chain-ru\"}]}",
+            "sniffing": {"enabled": true},
+            "streamSettings": "{\"network\":\"tcp\"}",
+            "shouldProxy": null, "overridePort": null
+        });
+        let stream = serde_json::json!({"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.microsoft.com"]}});
+        let body = build_update_body(&row, &stream);
+        assert_eq!(body["port"], 10090);
+        assert_eq!(body["id"], 7);
+        assert_eq!(body["enable"], true);
+        assert!(body["settings"].is_string(), "settings строкой");
+        assert!(
+            body["sniffing"].is_string(),
+            "sniffing сериализуется из объекта"
+        );
+        assert!(body["streamSettings"]
+            .as_str()
+            .unwrap()
+            .contains("www.microsoft.com"));
+        assert!(
+            body.get("shouldProxy").is_none(),
+            "производные/null поля не передаём"
+        );
+    }
+
+    #[test]
+    fn mass_degradation_blocks_ladder_but_single_exit_rotates() {
+        // два выхода: оба protocol-block — шагов нет; один ok — у плохого шаг есть
+        let mut st = one_exit_state();
+        use crate::state::Exit;
+        st.exits.push(Exit {
+            name: "fr".to_string(),
+            fwmark: 0x300,
+            force: crate::state::ForceMode::Reality,
+            reality: Some(st.exits[0].reality.clone().unwrap()),
+            xhttp: None,
+            awg: None,
+            path_order: None,
+        });
+        st.pins = vec![];
+        let applied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut rotator_for = |_: &str| -> Option<Box<dyn Rotator>> {
+            Some(Box::new(MockRotator {
+                steps: vec![LadderStep::RealitySni, LadderStep::Quarantine],
+                applied: applied.clone(),
+            }))
+        };
+        let mut file = RecoverFile::default();
+        let cfg = RecoverConfig::default();
+        let t0 = 9_000_000u64;
+        // оба плохие (2 цикла)
+        for i in 0..2u64 {
+            let mut diag = MapDiag {
+                bad: vec!["se".into(), "fr".into()],
+                local: true,
+            };
+            let out = cycle(
+                &st,
+                &mut file,
+                &cfg,
+                &mut diag,
+                &mut rotator_for,
+                &mut |_| Ok(()),
+                &mut |_| {},
+                false,
+                t0 + i * 60,
+            );
+            // событие о масс-деградации — одно на эпизод (без спама)
+            let announced = out
+                .actions
+                .iter()
+                .any(|a| a.summary.contains("деград канала RU"));
+            assert_eq!(announced, i == 0);
+        }
+        assert!(
+            applied.borrow().is_empty(),
+            "при массовой деградации ротации нет"
+        );
+        assert_eq!(file.exits["se"].state, RecoverState::Degraded);
+        // второй вышел в норму — первому разрешаем шаг (цикл наблюдения + цикл шага)
+        let mut diag = MapDiag {
+            bad: vec!["se".into()],
+            local: true,
+        };
+        let o1 = cycle(
+            &st,
+            &mut file,
+            &cfg,
+            &mut diag,
+            &mut rotator_for,
+            &mut |_| Ok(()),
+            &mut |_| {},
+            false,
+            t0 + 120,
+        );
+        let o2 = cycle(
+            &st,
+            &mut file,
+            &cfg,
+            &mut diag,
+            &mut rotator_for,
+            &mut |_| Ok(()),
+            &mut |_| {},
+            false,
+            t0 + 180,
+        );
+        assert_eq!(
+            *applied.borrow(),
+            vec![LadderStep::RealitySni],
+            "o1={o1:?} o2={o2:?} file={file:?}"
+        );
+    }
+
+    /// Диаг: выходы из `bad` — protocol-block, остальные — Ok.
+    #[derive(Clone)]
+    struct MapDiag {
+        bad: Vec<String>,
+        local: bool,
+    }
+    impl Diagnost for MapDiag {
+        fn signals(&mut self, exit: &str, _ports: &[(PathKind, u16)]) -> ExitSignals {
+            if self.bad.iter().any(|b| b == exit) {
+                ExitSignals {
+                    any_data_ok: false,
+                    any_handshake_ok: true,
+                    ssh_ok: true,
+                    reachable_from_abroad: None,
+                    local_net: self.local,
+                    ..Default::default()
+                }
+            } else {
+                ExitSignals {
+                    any_data_ok: true,
+                    any_handshake_ok: true,
+                    ssh_ok: true,
+                    local_net: self.local,
+                    ..Default::default()
+                }
+            }
+        }
     }
 
     #[test]
