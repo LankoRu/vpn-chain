@@ -132,12 +132,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          latest=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || echo "")
+          latest=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
           if [ -z "$latest" ]; then
             tag=v0.1.0
           else
             IFS=. read -r maj min patch <<< "${latest#v}"
             tag="v${maj}.${min}.$((patch + 1))"
           fi
+          echo "prev=[$latest] next=[$tag]"
           gh release create "$tag" dist/* --title "$tag" --notes "vpn-chain + amneziawg-go (linux amd64/arm64, статические) + sha256sums.txt; commit ${GITHUB_SHA}"
           echo "создан релиз $tag"
