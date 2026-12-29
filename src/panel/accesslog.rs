@@ -703,6 +703,40 @@ mod tests {
         assert_eq!(entries[9].outbound.as_deref(), Some("api"));
     }
 
+    /// Фикстура со живого русского входа (VLESS+Reality, тестовые SOCKS, api):
+    /// парсер обязан съедать 100% строк реального входа.
+    #[test]
+    fn parses_real_entrance_fixture_completely() {
+        let text = fixture("access-entrance.log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6);
+        let mut ring = ConnectionRing::new(50);
+        for line in &lines {
+            let entry = parse_line(line, 0).unwrap_or_else(|| panic!("не разобрано: {line}"));
+            ring.push(&entry);
+        }
+        assert_eq!(ring.skipped, 0);
+        assert_eq!(ring.parsed, 6);
+        // api-шум отброшен, остались четыре направления + одно из них с email
+        assert_eq!(ring.len(), 5);
+        let rows = ring.rows();
+        let figma = rows
+            .iter()
+            .find(|r| r.target == "tcp:www.figma.com:443")
+            .unwrap();
+        assert_eq!(figma.inbound.as_deref(), Some("reality-in"));
+        assert_eq!(figma.outbound.as_deref(), Some("awg-fin-awg"));
+        assert_eq!(figma.email.as_deref(), Some("user-1-reality"));
+        assert!(ring
+            .rows()
+            .iter()
+            .any(|r| r.outbound.as_deref() == Some("se-reality")));
+        assert!(ring
+            .rows()
+            .iter()
+            .any(|r| r.outbound.as_deref() == Some("fr-reality")));
+    }
+
     #[test]
     fn parses_all_detour_forms_and_email() {
         let text = fixture("access-synthetic.log");

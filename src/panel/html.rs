@@ -326,27 +326,52 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
         }
         out.push_str("</tbody></table>");
     } else if !rows.is_empty() {
-        // Fallback: xray не отдаёт online-карту (нет email-учёток) — собираем
-        // устройства из последних соединений.
-        let mut seen: Vec<(String, usize, u64)> = Vec::new();
+        // Fallback: xray не отдаёт онлайн-карту (policy.statsUserOnline выключен
+        // в применённом конфиге) — собираем устройства из последних соединений,
+        // группируя по IP без эфемерного порта.
+        let mut devices: Vec<(String, u64, u64, Vec<String>)> = Vec::new();
         for row in rows {
-            if let Some(at) = seen.iter_mut().find(|(from, _, _)| *from == row.from) {
-                at.1 += 1;
-                at.2 = at.2.max(row.last_seen_ms);
-            } else {
-                seen.push((row.from.clone(), 1, row.last_seen_ms));
+            let host = crate::panel::accesslog::source_host(&row.from).to_string();
+            let user = row.email.clone().unwrap_or_default();
+            match devices.iter_mut().find(|(h, _, _, _)| *h == host) {
+                Some(entry) => {
+                    entry.1 += row.count;
+                    entry.2 = entry.2.max(row.last_seen_ms);
+                    if !user.is_empty() && !entry.3.contains(&user) {
+                        entry.3.push(user);
+                    }
+                }
+                None => devices.push((
+                    host,
+                    row.count,
+                    row.last_seen_ms,
+                    if user.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![user]
+                    },
+                )),
             }
         }
-        out.push_str(
-            "<p class=\"muted\">xray не отдаёт карту онлайн-сессий — по последним соединениям:</p>",
-        );
-        out.push_str(
-            "<table><thead><tr><th>адрес источника</th><th>соединений</th></tr></thead><tbody>",
-        );
-        for (from, count, _) in seen.iter().take(50) {
+        devices.sort_by_key(|(_, _, last_seen, _)| std::cmp::Reverse(*last_seen));
+        out.push_str("<p class=\"muted\">xray не отдаёт карту онлайн-сессий — по последним соединениям, сгруппировано по устройству:</p>");
+        out.push_str("<table><thead><tr><th>устройство</th><th>соединений</th><th>было активно</th><th>пользователи</th></tr></thead><tbody>");
+        for (host, count, last_seen, users) in devices.iter().take(50) {
+            let users_label = if users.is_empty() {
+                "—".to_string()
+            } else {
+                users
+                    .iter()
+                    .map(|u| short_identity(Some(u)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
             out.push_str(&format!(
-                "<tr><td><code>{}</code></td><td>{count}</td></tr>",
-                escape(from)
+                "<tr><td><code>{}</code></td><td>{}</td><td>{} назад</td><td>{}</td></tr>",
+                escape(host),
+                count,
+                human_age(snapshot.generated_at_ms, *last_seen),
+                users_label,
             ));
         }
         out.push_str("</tbody></table>");
@@ -560,6 +585,50 @@ mod tests {
         let html = online(&status, &rows);
         assert!(html.contains("не отдаёт карту онлайн-сессий"), "{html}");
         assert!(html.contains("203.0.113.7"));
+    }
+
+    /// Онлайн-блок группирует соединения по устройству (IP без порта).
+    #[test]
+    fn online_groups_rows_by_device() {
+        let mut status = status_for("group", Some("se-xhttp"), true);
+        status.online.clear();
+        let mk = |port: u64, target: &str, at: u64| crate::panel::accesslog::ConnRow {
+            first_seen_ms: at,
+            last_seen_ms: at,
+            count: 1,
+            from: format!("192.0.2.7:{port}"),
+            target: target.to_string(),
+            inbound: Some("reality-in".to_string()),
+            outbound: Some("se-reality".to_string()),
+            accepted: true,
+            email: Some("user-9-reality".to_string()),
+        };
+        let rows = vec![
+            mk(5001, "tcp:a.test:443", 1_798_553_000_000),
+            mk(5002, "tcp:b.test:443", 1_798_553_100_000),
+            mk(5003, "tcp:c.test:443", 1_798_553_200_000),
+            crate::panel::accesslog::ConnRow {
+                from: "198.51.100.9:6001".to_string(),
+                ..mk(6001, "tcp:d.test:443", 1_798_553_050_000)
+            },
+        ];
+        let html = online(&status, &rows);
+        // три соединения одного устройства — одна строка с суммой
+        assert!(
+            html.contains("<code>192.0.2.7</code></td><td>3</td>"),
+            "{html}"
+        );
+        assert_eq!(
+            html.matches("192.0.2.7").count(),
+            1,
+            "устройство продублировано"
+        );
+        assert!(html.contains("<code>198.51.100.9</code></td><td>1</td>"));
+        // сортировка: самое свежее устройство сверху
+        let first = html.find("<tbody>").unwrap();
+        assert!(html.find("192.0.2.7").unwrap() > first);
+        assert!(html.find("192.0.2.7").unwrap() < html.find("198.51.100.9").unwrap());
+        assert!(html.contains("user-9…lity"), "email не усечён: {html}");
     }
 
     #[test]

@@ -182,7 +182,10 @@ pub fn render_value(state: &State, lists: &Lists) -> Result<Value, RenderError> 
             "services": ["HandlerService", "StatsService", "LoggerService", "RoutingService"]
         },
         "policy": {
-            "levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}},
+            // statsUserOnline включает онлайн-карту (user>>><email>>>online):
+            // без неё `xray api statsonlineiplist -all` отвечает {} (v26.11.9,
+            // app/dispatcher/default.go:182 gated by policy.Stats.UserOnline).
+            "levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true, "statsUserOnline": true}},
             "system": {
                 "statsInboundUplink": true,
                 "statsInboundDownlink": true,
@@ -1003,6 +1006,8 @@ mod tests {
         assert!(config["stats"].is_object());
         assert_eq!(config["policy"]["levels"]["0"]["statsUserUplink"], true);
         assert_eq!(config["policy"]["levels"]["0"]["statsUserDownlink"], true);
+        // онлайн-карта устройств включена: иначе statsonlineiplist отдаёт {}
+        assert_eq!(config["policy"]["levels"]["0"]["statsUserOnline"], true);
         let api = inbound(&config, "api");
         assert_eq!(api["listen"], "127.0.0.1");
         let index = rule_index(&config, |rule| has_str(&rule["inboundTag"], "api"));

@@ -148,6 +148,40 @@ jq . /run/vpn-chain/fallback-status.json
 - Список пуст, при этом `wc -l /var/log/vpn-chain/access.log` растёт — проверь
   `panel.access_log.path` и что конфиг xray содержит этот путь (`jq .log`).
 
+## Приёмка на русском входе (выполнено 2026-12-29)
+
+Проверено живьём, не на моках:
+
+- рендер отличается от ранее применённого конфига ровно одной строкой
+  `log.access` (сверка diff-ом перед apply);
+- `access.log` создаётся 0600, строки вида
+  `from 203.0.113.7:8741 accepted tcp:www.figma.com:443 [reality-in -> awg-fin-awg] email: user-1-reality`
+  и пробы `[socks-se-reality -> se-reality]` — фикстура
+  `tests/fixtures/access-entrance.log`;
+- в списке видно назначение, выход+путь, пользователя (усечённо) и агрегацию
+  повторов; служебные `[api -> api]` отсекаются;
+- смена force через панель: `api bo` применён, `xray api bi` показывает
+  override, `ActiveEnterTimestamp` юнита xray не изменился (сессии целы), после
+  возврата в auto контроллер на следующем тике сам восстановил override;
+- `panel serve` слушает только `127.0.0.1:8787`, ufw не менялся (22/tcp,
+  443/tcp), снаружи путь отдаёт 401 без пароля и 200 с паролем.
+
+Нюансы, найденные при приёмке:
+
+1. На входе есть ручной drop-in `vpn-chain-xray.service.d/30-routing-log.conf`
+   с вторым конфигом `/etc/vpn-chain/xray-log.json`. Он **перекрывает** `log`
+   из основного конфига: было `loglevel: info` + `access: ""` (access-строки
+   лились в journald) + `maskAddress: half` (адреса замазаны — панель бы
+   показал `95.27.*.*`). Итог: `{"log":{"access":"/var/log/vpn-chain/access.log","error":"","loglevel":"warning"}}`,
+   маскирование снято (файл 0600, root).
+2. `limit_req_zone` принимает только `r/s` и `r/m`; `rate=10r/min` — ошибка
+   `invalid rate` на `nginx -t`.
+3. Онлайн-карта (`xray api statsonlineiplist -all`) пустая, пока в
+   `policy.levels.0` нет `statsUserOnline: true` (в v26.11.9 трекинг онлайн
+   гейтится именно политикой). Рендер ставит её; без рестарта xray поле не
+   применится.
+4. `htpasswd` на входе не установлен — используется `openssl passwd -apr1`.
+
 ## Откат
 
 ```bash

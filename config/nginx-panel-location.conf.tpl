@@ -16,7 +16,7 @@
 #
 # 1) В блок http (один раз), например в /etc/nginx/conf.d/vpn-chain-panel.conf:
 #
-#    limit_req_zone $binary_remote_addr zone=vpn_chain_panel:1m rate=10r/min;
+#    limit_req_zone $binary_remote_addr zone=vpn_chain_panel:1m rate=30r/m;   # единицы: r/s или r/m (r/min nginx отвергает)
 #
 # 2) Внутрь существующего server-блока vhost (127.0.0.1:8443):
 
@@ -44,7 +44,9 @@ location ^~ /PANEL_PREFIX/ {
 #
 #    install -m 600 /dev/null /etc/vpn-chain/panel.pass
 #    $EDITOR /etc/vpn-chain/panel.pass                 # один секрет, 0600
-#    htpasswd -B -c /etc/vpn-chain/panel.htpasswd admin < /etc/vpn-chain/panel.pass
+#    # htpasswd может отсутствовать (apache2-utils не ставится): берём openssl
+#    printf 'admin:%s\n' "$(openssl passwd -apr1 $(cat /etc/vpn-chain/panel.pass))" \
+#      > /etc/vpn-chain/panel.htpasswd
 #    chown root:www-data /etc/vpn-chain/panel.htpasswd
 #    chmod 640 /etc/vpn-chain/panel.htpasswd
 #
