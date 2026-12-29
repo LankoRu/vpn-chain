@@ -81,7 +81,10 @@
 - Служба перебора должна писать снимок: `vpn-chain fallback run` с
   `--status-file /run/vpn-chain/fallback-status.json` (в шаблоне юнита — по
   умолчанию). Без снимка панель показывает каналы, но помечает статусы как
-  устаревшие.
+  устаревшие. Каталог `/run/vpn-chain` общий для панели и fallback, поэтому в
+  обоих юнитах `RuntimeDirectory=vpn-chain` и `RuntimeDirectoryPreserve=yes`:
+  иначе рестарт панели удаляет снимок и до следующего тика fallback панель
+  пишет «снимка перебора нет».
 
 ## Доступ
 

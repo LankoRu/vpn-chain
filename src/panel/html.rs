@@ -31,7 +31,7 @@ pub fn escape(value: &str) -> String {
     out
 }
 
-/// Каркас страницы: два самообновляющихся блока + подпись источника.
+/// Каркас страницы: три самообновляющихся блока (htmx-опрос).
 pub fn page(nonce: &str, ttl_secs: u64) -> String {
     // Каналы и онлайн — раз в ttl; список подключений — вдвое чаще: он обязан
     // обновляться «на лету», а его дешёвый путь не трогает xray api.
@@ -46,11 +46,16 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 <link rel="stylesheet" href="assets/panel.css">
 <script src="assets/htmx.min.js"></script>
 </head><body>
-<header><h1>vpn-chain</h1><span class="muted">русский вход · панель наблюдения</span></header>
-<section id="channels" hx-get="frag/channels" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
-<section id="conns" hx-get="frag/conns" hx-trigger="every {fast}ms" hx-swap="innerHTML"></section>
-<section id="online" hx-get="frag/online" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
-<noscript><p>Для автообновления нужен JS (htmx). Обновляйте страницу вручную.</p></noscript>
+<header class="top">
+  <div class="brand"><span class="pulse" aria-hidden="true"></span><h1>vpn-chain</h1></div>
+  <div class="top-meta">русский вход · панель наблюдения</div>
+</header>
+<main>
+<section id="channels" class="card" hx-get="frag/channels" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
+<section id="conns" class="card" hx-get="frag/conns" hx-trigger="every {fast}ms" hx-swap="innerHTML"></section>
+<section id="online" class="card" hx-get="frag/online" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
+</main>
+<noscript><p class="muted">Для автообновления нужен JS (htmx). Обновляйте страницу вручную.</p></noscript>
 </body></html>"#
     )
 }
@@ -58,8 +63,9 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 /// Фрагмент «Каналы»: по выходу — очередь путей, статусы, force, счётчики.
 pub fn channels(snapshot: &PanelStatus, rows: Option<&ExitRow>) -> String {
     let mut out = String::new();
-    out.push_str("<h2>Каналы выхода</h2>");
-    out.push_str(&status_line(snapshot));
+    out.push_str("<div class=\"card-title\"><h2>Каналы выхода</h2>");
+    out.push_str(&status_pills(snapshot));
+    out.push_str("</div>");
     let exits: Vec<&ExitRow> = match rows {
         Some(one) => vec![one],
         None => snapshot.exits.iter().collect(),
@@ -78,99 +84,144 @@ pub fn channels(snapshot: &PanelStatus, rows: Option<&ExitRow>) -> String {
     out
 }
 
-fn status_line(snapshot: &PanelStatus) -> String {
+fn status_pills(snapshot: &PanelStatus) -> String {
     let xray = if snapshot.xray_reachable {
         match snapshot.xray_uptime_secs {
-            Some(secs) => format!("xray активен, аптайм {}", human_duration(secs)),
-            None => "xray активен".to_string(),
+            Some(secs) => format!(
+                "<span class=\"pill ok\">xray активен · аптайм {}</span>",
+                human_duration(secs)
+            ),
+            None => "<span class=\"pill ok\">xray активен</span>".to_string(),
         }
     } else {
-        "<span class=\"warn\">xray недоступен</span>".to_string()
+        "<span class=\"pill dead\">xray недоступен</span>".to_string()
     };
     let stale = snapshot.panel.stale_after_secs;
     let controller = match snapshot.snapshot_age_secs {
         Some(age) if age > stale => {
-            format!("<span class=\"warn\">снимок перебора устарел: {age} с назад</span>")
+            format!("<span class=\"pill warn\">снимок перебора устарел: {age} с назад</span>")
         }
-        Some(age) => format!("снимок перебора: {age} с назад"),
-        None => "<span class=\"warn\">снимка перебора нет (служба fallback?)</span>".to_string(),
+        Some(age) => format!("<span class=\"pill ok\">снимок перебора: {age} с назад</span>"),
+        None => {
+            "<span class=\"pill warn\">снимка перебора нет (служба fallback?)</span>".to_string()
+        }
     };
-    format!("<p class=\"muted\">{xray} · {controller}</p>")
+    format!("<div class=\"pills\">{xray}{controller}</div>")
 }
 
 fn exit_block(snapshot: &PanelStatus, exit: &ExitRow) -> String {
+    let is_global = exit.exit.is_none();
+    let name = exit.exit.as_deref().unwrap_or("bal-auto");
     let title = match &exit.exit {
-        Some(name) => format!("Выход {name}"),
+        Some(exit_name) => format!("Выход {exit_name}"),
         None => "Перебор по умолчанию (bal-auto)".to_string(),
     };
     let mut out = String::new();
+    out.push_str("<div class=\"exit\">");
+    out.push_str("<div class=\"exit-head\"><div class=\"exit-title\">");
+    out.push_str(&format!("<h3>{}</h3>", escape(&title)));
     out.push_str(&format!(
-        "<h3>{} {}</h3>",
-        escape(&title),
-        auto_button(
-            exit.exit.as_deref().unwrap_or(""),
-            exit.force == ForceMode::Auto
-        )
+        "<span class=\"bal\">{}</span>",
+        escape(&exit.balancer)
     ));
+    if exit.exit.is_some() {
+        out.push_str(&format!("<span class=\"chip\">пинов {}</span>", exit.pins));
+    }
+    out.push_str("</div>");
+    // Сегментированный переключатель force (только для выходов, не для
+    // глобального bal-auto: у него нет своего force).
+    if !is_global {
+        out.push_str(&force_switch(exit, name));
+    }
+    out.push_str("</div>");
     out.push_str(&format!(
-        "<p>балансировщик <code>{}</code> · force <b>{}</b> · намерение <b>{}</b> · override xray <b>{}</b>{}",
-        escape(&exit.balancer),
+        "<p class=\"exit-meta\">force <b>{}</b><span class=\"sep\">·</span>намерение <b>{}</b><span class=\"sep\">·</span>override xray <b>{}</b></p>",
         force_label(exit.force),
         tag_label(snapshot, exit.selection.as_deref()),
         tag_label(snapshot, exit.xray_override.as_deref()),
-        if exit.exit.is_some() {
-            format!(" · пинов {}", exit.pins)
-        } else {
-            String::new()
-        }
     ));
-    out.push_str("</p>");
-    for warning in &exit.warnings {
-        out.push_str(&format!("<p class=\"warn\">⚠ {}</p>", escape(warning)));
-    }
-    if exit.diverged() {
-        out.push_str("<p class=\"warn\">⚠ намерение и фактический override различаются</p>");
+    if !exit.warnings.is_empty() || exit.diverged() {
+        out.push_str("<ul class=\"warns\">");
+        for warning in &exit.warnings {
+            out.push_str(&format!("<li>⚠ {}</li>", escape(warning)));
+        }
+        if exit.diverged() {
+            out.push_str("<li>⚠ намерение и фактический override различаются</li>");
+        }
+        out.push_str("</ul>");
     }
     if exit.channels.is_empty() {
-        out.push_str("<p class=\"muted\">путей нет</p>");
+        out.push_str("<p class=\"muted\">путей нет</p></div>");
         return out;
     }
-    out.push_str("<table><thead><tr><th>путь</th><th>статус</th><th>пробы</th><th>отклик</th><th>трафик ↑/↓</th><th>force</th></tr></thead><tbody>");
+    out.push_str("<div class=\"scroll\"><table class=\"channels\"><thead><tr><th>путь</th><th>статус</th><th class=\"num\">пробы</th><th>отклик</th><th class=\"num\">трафик ↑/↓</th></tr></thead><tbody>");
     for channel in &exit.channels {
         out.push_str(&channel_row_html(snapshot, channel));
     }
-    out.push_str("</tbody></table>");
+    out.push_str("</tbody></table></div></div>");
     out
+}
+
+/// Сегментированный переключатель force выхода: auto + каждый его путь.
+fn force_switch(exit: &ExitRow, name: &str) -> String {
+    let mut out = String::from("<div class=\"seg\" role=\"group\" aria-label=\"force\">");
+    let is_auto = exit.force == ForceMode::Auto;
+    out.push_str(&force_option(name, "auto", "auto", is_auto));
+    for channel in &exit.channels {
+        let kind = channel.kind.suffix();
+        let active = crate::state::force_kind(exit.force) == Some(channel.kind);
+        out.push_str(&force_option(name, kind, kind, active));
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// Одна кнопка сегментированного переключателя — своя форма (POST).
+fn force_option(exit: &str, value: &str, label: &str, active: bool) -> String {
+    let class = if active { "seg-btn active" } else { "seg-btn" };
+    let pressed = if active { "true" } else { "false" };
+    format!(
+        "<form method=\"post\" action=\"action/force\" hx-post=\"action/force\" hx-swap=\"none\">\
+         <input type=\"hidden\" name=\"exit\" value=\"{exit}\">\
+         <input type=\"hidden\" name=\"force\" value=\"{value}\">\
+         <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">\
+         <button type=\"submit\" class=\"{class}\" aria-pressed=\"{pressed}\"{disabled}>{label}</button></form>",
+        exit = escape(exit),
+        value = escape(value),
+        class = class,
+        pressed = pressed,
+        // нажатая кнопка disabled: повторный POST того же force бессмысленен
+        disabled = if active { " disabled" } else { "" },
+        label = escape(label),
+    )
 }
 
 fn channel_row_html(snapshot: &PanelStatus, channel: &ChannelRow) -> String {
     let status = if !channel.probed {
-        "<span class=\"unknown\">нет данных проб</span>".to_string()
+        "<span class=\"badge unknown\">нет данных</span>".to_string()
     } else if channel.alive {
-        "<span class=\"ok\">жив</span>".to_string()
+        "<span class=\"badge ok\">жив</span>".to_string()
     } else {
-        "<span class=\"dead\">мёртв</span>".to_string()
+        "<span class=\"badge dead\">мёртв</span>".to_string()
     };
-    let marks = {
-        let mut marks = Vec::new();
-        if channel.selected {
-            marks.push("выбран");
-        }
-        if channel.active_in_xray {
-            marks.push("в xray");
-        }
-        if !channel.candidate {
-            marks.push("вне force");
-        }
-        if channel.forced {
-            marks.push("force");
-        }
-        marks.join(", ")
-    };
+    let mut marks = Vec::new();
+    if channel.selected {
+        marks.push("<span class=\"mark sel\">выбран</span>");
+    }
+    if channel.active_in_xray {
+        marks.push("<span class=\"mark\">в xray</span>");
+    }
+    if !channel.candidate {
+        marks.push("<span class=\"mark off\">вне force</span>");
+    }
+    if channel.forced {
+        marks.push("<span class=\"mark pin\">force</span>");
+    }
     let probes = format!("↑{} ↓{}", channel.ok_streak, channel.fail_streak);
     let latency = match (channel.last_probe_ms, channel.last_probe_at_ms) {
         (Some(ms), Some(at)) => format!(
-            "{ms} мс · {} назад",
+            "{} мс<div class=\"muted small\">{} назад</div>",
+            ms,
             human_age(snapshot.generated_at_ms, at)
         ),
         (Some(ms), None) => format!("{ms} мс"),
@@ -181,55 +232,43 @@ fn channel_row_html(snapshot: &PanelStatus, channel: &ChannelRow) -> String {
         .as_deref()
         .map(|e| {
             format!(
-                "<div class=\"muted small\">{}</div>",
+                "<div class=\"err small\">{}</div>",
                 escape(&truncate(e, 120))
             )
         })
         .unwrap_or_default();
     format!(
-        "<tr><td><code>{}</code><div class=\"muted small\">{}</div></td><td>{}<div class=\"muted small\">{}</div></td><td>{}</td><td>{}{}</td><td>{}</td><td>{}</td></tr>",
+        "<tr class=\"ch {}\"><td><span class=\"kind kind-{}\">{}</span><div class=\"tag\">{}</div></td>\
+         <td>{}<div class=\"marks\">{}</div></td>\
+         <td class=\"num\">{}</td>\
+         <td>{}{}</td>\
+         <td class=\"num traffic\">{} / {}</td></tr>",
+        if !channel.probed {
+            "unknown"
+        } else if channel.alive {
+            "alive"
+        } else {
+            "dead"
+        },
+        channel.kind.suffix(),
         channel.kind.suffix(),
         escape(&channel.tag),
         status,
-        escape(&marks),
+        marks.join(" "),
         probes,
         latency,
         error,
-        human_bytes(channel.up) + " / " + &human_bytes(channel.down),
-        force_buttons(&channel.exit, channel.kind, channel.forced),
-    )
-}
-
-/// Кнопки force: форма на путь (auto рядом). Носитель подставляется при
-/// отдаче фрагмента (`inject_nonce`).
-fn force_buttons(exit: &str, kind: crate::state::PathKind, is_current: bool) -> String {
-    let kind_name = kind.suffix();
-    let disabled = if is_current { " disabled" } else { "" };
-    format!(
-        "<form method=\"post\" action=\"action/force\" hx-post=\"action/force\" hx-swap=\"none\">         <input type=\"hidden\" name=\"exit\" value=\"{exit}\">         <input type=\"hidden\" name=\"force\" value=\"{kind}\">         <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">         <button type=\"submit\"{disabled}>{label}</button></form>",
-        exit = escape(exit),
-        kind = kind_name,
-        disabled = disabled,
-        label = kind_name,
-    )
-}
-
-/// Форма снятия force.
-fn auto_button(exit: &str, is_auto: bool) -> String {
-    let disabled = if is_auto { " disabled" } else { "" };
-    format!(
-        "<form method=\"post\" action=\"action/force\" hx-post=\"action/force\" hx-swap=\"none\">         <input type=\"hidden\" name=\"exit\" value=\"{exit}\">         <input type=\"hidden\" name=\"force\" value=\"auto\">         <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">         <button type=\"submit\"{disabled}>auto</button></form>",
-        exit = escape(exit),
-        disabled = disabled,
+        human_bytes(channel.up),
+        human_bytes(channel.down),
     )
 }
 
 /// Фрагмент «Подключения»: бегущий список из access-лога.
 pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
     let mut out = String::new();
-    out.push_str("<h2>Подключения (последние)</h2>");
+    out.push_str("<div class=\"card-title\"><h2>Подключения</h2>");
     out.push_str(&format!(
-        "<p class=\"muted\">источник: {} · {} · буфер {} записей · без истории</p>",
+        "<div class=\"meta\">{} · {} · буфер {} записей · без истории</div>",
         escape(&snapshot.access.path.display().to_string()),
         if snapshot.access.exists {
             format!("размер {}", human_bytes(snapshot.access.size_bytes))
@@ -238,6 +277,7 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
         },
         snapshot.panel.ring_size,
     ));
+    out.push_str("</div>");
     if !snapshot.access.enabled {
         out.push_str("<p class=\"warn\">⚠ access-лог выключен в состоянии — список пуст.</p>");
     }
@@ -252,7 +292,7 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
         );
         return out;
     }
-    out.push_str("<table><thead><tr><th>обновлено</th><th>источник</th><th>прото</th><th>назначение</th><th>куда</th><th>пользователь</th><th>×</th></tr></thead><tbody>");
+    out.push_str("<div class=\"scroll\"><table class=\"conns\"><thead><tr><th>активность</th><th>источник</th><th>прото</th><th>назначение</th><th>куда</th><th>пользователь</th><th class=\"num\">×</th></tr></thead><tbody>");
     for row in rows {
         let age = human_age(snapshot.generated_at_ms, row.last_seen_ms);
         // подсветка: строка жила меньше 10 с — видно, что список живой
@@ -262,21 +302,27 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
             ""
         };
         out.push_str(&format!(
-            "<tr class=\"{}{}\"><td title=\"первое соединение: {}\"><b>{}</b><span class=\"muted small\"> {}</span></td><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            if row.accepted { "ok-row" } else { "dead-row" },
-            fresh,
-            format_hms(row.first_seen_ms, snapshot.local_offset_secs),
-            format_clock(row.last_seen_ms, snapshot.local_offset_secs),
-            age,
-            escape(&row.from),
-            row.proto(),
-            escape(&row.target_display()),
-            direction_label(snapshot, row),
-            short_identity(row.email.as_deref()),
-            row.count,
+            "<tr class=\"{row_class}{fresh}\"><td class=\"when\" title=\"первое соединение: {first}\"><b>{clock}</b><span class=\"muted small\"> {age}</span></td>\
+             <td><code class=\"src\">{from}</code></td>\
+             <td><span class=\"chip proto proto-{proto}\">{proto}</span></td>\
+             <td><code class=\"dst\">{dst}</code></td>\
+             <td>{direction}</td>\
+             <td>{user}</td>\
+             <td class=\"num\">{count}</td></tr>",
+            row_class = if row.accepted { "ok-row" } else { "dead-row" },
+            fresh = fresh,
+            first = format_hms(row.first_seen_ms, snapshot.local_offset_secs),
+            clock = format_clock(row.last_seen_ms, snapshot.local_offset_secs),
+            age = age,
+            from = escape(&row.from),
+            proto = row.proto(),
+            dst = escape(&row.target_display()),
+            direction = direction_label(snapshot, row),
+            user = short_identity(row.email.as_deref()),
+            count = row.count,
         ));
     }
-    out.push_str("</tbody></table>");
+    out.push_str("</tbody></table></div>");
     out
 }
 
@@ -284,16 +330,16 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
 pub fn direction_label(snapshot: &PanelStatus, row: &ConnRow) -> String {
     let Some(outbound) = row.outbound.as_deref() else {
         return if row.accepted {
-            "<span class=\"unknown\">не указан</span>".to_string()
+            "<span class=\"pill dir unknown\">не указан</span>".to_string()
         } else {
-            "<span class=\"dead\">отказ</span>".to_string()
+            "<span class=\"pill dir dead\">отказ</span>".to_string()
         };
     };
     match outbound {
-        "direct" => "напрямую (RU)".to_string(),
-        "block" => "заблокирован".to_string(),
-        "dns" => "DNS входа".to_string(),
-        "api" => "служебный API".to_string(),
+        "direct" => "<span class=\"pill dir direct\">напрямую (RU)</span>".to_string(),
+        "block" => "<span class=\"pill dir dead\">заблокирован</span>".to_string(),
+        "dns" => "<span class=\"pill dir direct\">DNS входа</span>".to_string(),
+        "api" => "<span class=\"pill dir unknown\">служебный API</span>".to_string(),
         other => {
             for exit in &snapshot.exits {
                 if let Some(channel) = exit.channels.iter().find(|c| c.tag == other) {
@@ -303,13 +349,13 @@ pub fn direction_label(snapshot: &PanelStatus, row: &ConnRow) -> String {
                         ""
                     };
                     return format!(
-                        "выход <b>{}</b> · {}{mark}",
+                        "<span class=\"pill dir route\">выход <b>{}</b> · {}{mark}</span>",
                         escape(&channel.exit),
                         channel.kind.suffix(),
                     );
                 }
             }
-            format!("<span class=\"unknown\">{}</span>", escape(other))
+            format!("<span class=\"pill dir unknown\">{}</span>", escape(other))
         }
     }
 }
@@ -317,12 +363,12 @@ pub fn direction_label(snapshot: &PanelStatus, row: &ConnRow) -> String {
 /// Фрагмент «Онлайн»: пользователи и их адреса.
 pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
     let mut out = String::new();
-    out.push_str("<h2>Онлайн</h2>");
+    out.push_str("<div class=\"card-title\"><h2>Онлайн</h2></div>");
     if !snapshot.online.is_empty() {
-        out.push_str("<table><thead><tr><th>пользователь</th><th>адреса источника</th><th>трафик ↑/↓</th></tr></thead><tbody>");
+        out.push_str("<div class=\"scroll\"><table><thead><tr><th>пользователь</th><th>адреса источника</th><th class=\"num\">трафик ↑/↓</th></tr></thead><tbody>");
         for user in &snapshot.online {
             out.push_str(&format!(
-                "<tr><td>{}</td><td><code>{}</code></td><td>{} / {}</td></tr>",
+                "<tr><td>{}</td><td><code>{}</code></td><td class=\"num\">{} / {}</td></tr>",
                 short_identity(Some(&user.label)),
                 escape(
                     &user
@@ -339,7 +385,7 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
                 human_bytes(user.downlink),
             ));
         }
-        out.push_str("</tbody></table>");
+        out.push_str("</tbody></table></div>");
     } else if !rows.is_empty() {
         // Fallback: xray не отдаёт онлайн-карту (policy.statsUserOnline выключен
         // в применённом конфиге) — собираем устройства из последних соединений,
@@ -370,7 +416,7 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
         }
         devices.sort_by_key(|(_, _, last_seen, _)| std::cmp::Reverse(*last_seen));
         out.push_str("<p class=\"muted\">xray не отдаёт карту онлайн-сессий — по последним соединениям, сгруппировано по устройству:</p>");
-        out.push_str("<table><thead><tr><th>устройство</th><th>соединений</th><th>было активно</th><th>пользователи</th></tr></thead><tbody>");
+        out.push_str("<div class=\"scroll\"><table><thead><tr><th>устройство</th><th class=\"num\">соединений</th><th>было активно</th><th>пользователи</th></tr></thead><tbody>");
         for (host, count, last_seen, users) in devices.iter().take(50) {
             let users_label = if users.is_empty() {
                 "—".to_string()
@@ -382,14 +428,14 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
                     .join(" ")
             };
             out.push_str(&format!(
-                "<tr><td><code>{}</code></td><td>{}</td><td>{} назад</td><td>{}</td></tr>",
+                "<tr><td><code>{}</code></td><td class=\"num\">{}</td><td>{} назад</td><td>{}</td></tr>",
                 escape(host),
                 count,
                 human_age(snapshot.generated_at_ms, *last_seen),
                 users_label,
             ));
         }
-        out.push_str("</tbody></table>");
+        out.push_str("</tbody></table></div>");
     } else {
         out.push_str("<p class=\"muted\">Онлайн-сессий не видно (нет данных API и лога).</p>");
     }
@@ -554,8 +600,11 @@ mod tests {
         // прямой выход и блокировка
         assert!(html.contains("напрямую (RU)"));
         assert!(html.contains("заблокирован"));
-        // udp-сессия
-        assert!(html.contains("<td>udp</td>"));
+        // udp-сессия (чип транспорта)
+        assert!(
+            html.contains("proto-udp\">udp<"),
+            "нет чипа транспорта: {html}"
+        );
         // усечённый email: полный label не светится
         assert!(
             !html.contains("user-1-reality</code>"),
@@ -666,7 +715,7 @@ mod tests {
         let html = online(&status, &rows);
         // три соединения одного устройства — одна строка с суммой
         assert!(
-            html.contains("<code>192.0.2.7</code></td><td>3</td>"),
+            html.contains("<code>192.0.2.7</code></td><td class=\"num\">3</td>"),
             "{html}"
         );
         assert_eq!(
@@ -674,7 +723,7 @@ mod tests {
             1,
             "устройство продублировано"
         );
-        assert!(html.contains("<code>198.51.100.9</code></td><td>1</td>"));
+        assert!(html.contains("<code>198.51.100.9</code></td><td class=\"num\">1</td>"));
         // сортировка: самое свежее устройство сверху
         let first = html.find("<tbody>").unwrap();
         assert!(html.find("192.0.2.7").unwrap() > first);

@@ -16,6 +16,10 @@ ExecStart=/usr/local/bin/vpn-chain --state /etc/vpn-chain/state.json panel serve
 # лога при запуске и падает без каталога.
 RuntimeDirectory=vpn-chain
 RuntimeDirectoryMode=0700
+# /run/vpn-chain — общий для панели и fallback: снимок перебора пишет fallback.
+# Без Preserve рестарт панели удаляет файл, и до следующего тика fallback
+# (до 30 с) панель показывает «снимка перебора нет».
+RuntimeDirectoryPreserve=yes
 LogsDirectory=vpn-chain
 LogsDirectoryMode=0700
 Restart=always
