@@ -240,6 +240,11 @@ pub fn entrance_setconf(state: &State) -> Result<String, AwgConfigError> {
         writeln!(out, "{key} = {value}").expect("запись в String");
     }
     for user in &state.users {
+        // Отключённая учётка (M5) выпадает из пира, но сохраняет ключ и адрес
+        // в state: включение возвращает её без ротации identity.
+        if !user.enabled {
+            continue;
+        }
         out.push_str("\n[Peer]\n");
         writeln!(out, "PublicKey = {}", user.awg_public_key).expect("запись в String");
         writeln!(out, "AllowedIPs = {}", peer_allowed_ips(user.awg_address))
@@ -363,6 +368,8 @@ mod tests {
             reality_uuid: format!("uuid-{name}"),
             awg_public_key: public_key.to_string(),
             awg_address: address.parse().unwrap(),
+            enabled: true,
+            sub_token: None,
         }
     }
 
@@ -564,6 +571,18 @@ mod tests {
         assert!(!config.contains("Address ="));
         assert!(!config.contains("DNS ="));
         assert!(!config.contains("MTU ="));
+    }
+
+    #[test]
+    fn entrance_setconf_skips_disabled_user() {
+        // M5: отключённая учётка выпадает из пигов, но остаётся в state.
+        let mut state = state_with_users();
+        state.users[1].enabled = false;
+        let config = entrance_setconf(&state).unwrap();
+        assert_eq!(config.matches("[Peer]").count(), 1);
+        assert!(config.contains("PublicKey = awg-alice"));
+        assert!(!config.contains("PublicKey = awg-bob"));
+        assert!(!config.contains("10.9.0.3/32"));
     }
 
     #[test]

@@ -11,11 +11,11 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::apply::{apply, ApplyOutcome, ConfigValidator, ServiceRestarter};
 use crate::awg_apply::{apply_awg, release_awg, setup_awg_interface, CommandRunner};
@@ -100,6 +100,11 @@ pub enum Command {
     Provision {
         #[command(subcommand)]
         command: ProvisionCommand,
+    },
+    /// Операции с пользователями входа (M5): добавление, отзыв, подписки.
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
     },
     /// Операции с AWG-интерфейсами (userspace amneziawg-go).
     Awg {
@@ -205,6 +210,109 @@ pub enum FallbackCommand {
         #[arg(long, default_value = "/run/vpn-chain/fallback-status.json")]
         status_file: PathBuf,
     },
+}
+
+/// Операции с пользователями RU-входа (M5).
+#[derive(Debug, Subcommand)]
+pub enum UserCommand {
+    /// Добавить пользователя: генерируются Reality-UUID, AWG-пара и свободный
+    /// адрес пира из подсети входа.
+    Add {
+        /// Имя учётки (уникально; обычно имя человека или устройства).
+        name: String,
+        /// Свой Reality-UUID (по умолчанию — новый v4).
+        #[arg(long)]
+        reality_uuid: Option<String>,
+        /// Публичный ключ клиента (base64): режим «ключи на стороне клиента».
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Явный адрес пира (по умолчанию — первый свободный в подсети).
+        #[arg(long)]
+        address: Option<IpAddr>,
+        /// Куда записать клиентский AWG-конфиг (0600) — только если пару
+        /// сгенерировал сервер (то есть без `--public-key`).
+        #[arg(long)]
+        awg_out: Option<PathBuf>,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Удалить пользователя (отзыв: подписка и конфиги перестают его знать).
+    Remove {
+        /// Имя или id пользователя.
+        user: String,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Список пользователей: id, имя, флаг, адрес, identity.
+    List,
+    /// Показать пользователя: identity, ссылка Reality, статус подписки.
+    Show {
+        /// Имя или id пользователя.
+        user: String,
+    },
+    /// Переименовать учётку (identity не меняются).
+    Rename {
+        /// Имя или id пользователя.
+        user: String,
+        /// Новое имя.
+        name: String,
+    },
+    /// Включить учётку (вернуть в конфиг).
+    Enable {
+        /// Имя или id пользователя.
+        user: String,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Отключить учётку: убрать из конфига и пиеров AWG, ключи сохранить.
+    Disable {
+        /// Имя или id пользователя.
+        user: String,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Выдать персональную подписку (токен создаётся при первом вызове).
+    Sub {
+        /// Имя или id пользователя.
+        user: String,
+        /// Напечатать текст подписки, а не только URL.
+        #[arg(long)]
+        print: bool,
+        /// Основа URL подписки (публичный адрес nginx-снаппета).
+        #[arg(long)]
+        url_base: Option<String>,
+    },
+    /// Выпустить новый токен подписки (старый перестаёт работать).
+    TokenReset {
+        /// Имя или id пользователя.
+        user: String,
+        /// Основа URL подписки.
+        #[arg(long)]
+        url_base: Option<String>,
+    },
+}
+
+/// Флаги «сразу применить» для операций над пользователями.
+///
+/// Без `--config` меняется только состояние — живой вход не перезапускается;
+/// это же поведение нужно тестам и dry-run.
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Путь целевого xray-конфига: перерендерить и применить (рестарт юнита).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Имя systemd-юнита xray для рестарта.
+    #[arg(long, default_value = "xray")]
+    unit: String,
+    /// Бинарь xray для `xray run -test`.
+    #[arg(long, default_value = "xray")]
+    xray: PathBuf,
+    /// Файл со списками доменов и подсетей (нужен для рендера routing).
+    #[arg(long)]
+    lists: Option<PathBuf>,
+    /// Не переприменять AWG-интерфейсы (только конфиг xray).
+    #[arg(long)]
+    no_awg: bool,
 }
 
 /// Операции с AWG-интерфейсами.
@@ -448,6 +556,7 @@ pub fn run_with_runner(
             restarters,
         ),
         Command::Exit { command } => cmd_exit(&state_path, command),
+        Command::User { command } => cmd_user(&state_path, command, validators, restarters, runner),
         Command::Panel { command } => cmd_panel(&state_path, command),
         Command::Provision { command } => cmd_provision(command, runner),
         Command::Awg { command } => cmd_awg(&state_path, command, runner),
@@ -650,6 +759,262 @@ fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Команда `user` (M5): пользователи RU-входа и персональные подписки.
+fn cmd_user(
+    state_path: &Path,
+    command: UserCommand,
+    validators: &dyn ValidatorProvider,
+    restarters: &dyn RestarterProvider,
+    runner: &dyn CommandRunner,
+) -> Result<()> {
+    let enable_requested = matches!(command, UserCommand::Enable { .. });
+    match command {
+        UserCommand::Add {
+            name,
+            reality_uuid,
+            public_key,
+            address,
+            awg_out,
+            apply: flags,
+        } => {
+            let mut state = load_state(state_path)?;
+            let issued = crate::users::issue_user(
+                &state,
+                crate::users::UserDraft {
+                    name: name.clone(),
+                    reality_uuid,
+                    awg_public_key: public_key.clone(),
+                    awg_address: address,
+                },
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let user = issued.user.clone();
+            state
+                .add_user(user.clone())
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            println!(
+                "пользователь добавлен: {} (id {}, awg {}, uuid {})",
+                user.name, user.id, user.awg_address, user.reality_uuid
+            );
+            // Пару сгенерировал сервер: отдаём конфиг, приватный ключ в state
+            // не попадает (тот же порядок, что у `awg client`).
+            let client_side_key = public_key.is_some();
+            if let Some(private) = issued.awg_client_private_key.as_deref() {
+                let config = crate::awg::entrance_client_config(
+                    &state,
+                    &user.name,
+                    private,
+                    DEFAULT_AWG_DNS,
+                    crate::awg::DEFAULT_TUNNEL_ALLOWED_IPS,
+                    crate::awg::DEFAULT_TUNNEL_KEEPALIVE_SECS,
+                )
+                .map_err(|error| anyhow::anyhow!("клиентский AWG-конфиг: {error}"))?;
+                match awg_out.as_deref() {
+                    Some(path) => write_private_file(path, &config)?,
+                    None => print!("{config}"),
+                }
+            } else if client_side_key {
+                println!(
+                    "AWG-пару держит клиент: параметры входа — `user sub {}`",
+                    user.name
+                );
+            }
+            apply_user_change(&state, &flags, validators, restarters, runner)?;
+        }
+        UserCommand::Remove { user, apply: flags } => {
+            let mut state = load_state(state_path)?;
+            let removed = state
+                .remove_user(&user)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            // Подписка отзывается сама: токена больше нет в состоянии, роут
+            // `/sub/<token>` отдаёт 404.
+            println!("пользователь удалён: {} (id {})", removed.name, removed.id);
+            apply_user_change(&state, &flags, validators, restarters, runner)?;
+        }
+        UserCommand::List => {
+            let state = load_state(state_path)?;
+            for user in &state.users {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    user.id,
+                    user.name,
+                    if user.enabled { "on" } else { "off" },
+                    user.awg_address,
+                    user.reality_uuid
+                );
+            }
+            if state.users.is_empty() {
+                println!("пользователей нет");
+            }
+        }
+        UserCommand::Show { user } => {
+            let state = load_state(state_path)?;
+            let found = state
+                .find_user(&user)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!("{}", serde_json::to_string_pretty(found)?);
+            println!(
+                "reality: {}",
+                crate::users::reality_link(&state, found).map_err(|e| anyhow::anyhow!("{e}"))?
+            );
+            println!(
+                "подписка: {}",
+                match found.sub_token.as_deref() {
+                    Some(token) => format!("выдана ({})", sub_url(&state, token, None)),
+                    None => "не выпускалась".to_string(),
+                }
+            );
+        }
+        UserCommand::Rename { user, name } => {
+            let mut state = load_state(state_path)?;
+            let renamed = state
+                .rename_user(&user, &name)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            println!(
+                "переименован: {} (id {}, identity не изменены)",
+                renamed.name, renamed.id
+            );
+        }
+        UserCommand::Enable { user, apply: flags }
+        | UserCommand::Disable { user, apply: flags } => {
+            let enabled = enable_requested;
+            let mut state = load_state(state_path)?;
+            let changed = state
+                .set_user_enabled(&user, enabled)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            println!(
+                "пользователь {}: {} (id {}, identity сохранены)",
+                if changed.enabled {
+                    "включён"
+                } else {
+                    "отключён"
+                },
+                changed.name,
+                changed.id
+            );
+            apply_user_change(&state, &flags, validators, restarters, runner)?;
+        }
+        UserCommand::Sub {
+            user,
+            print,
+            url_base,
+        } => {
+            let mut state = load_state(state_path)?;
+            let token = state
+                .ensure_sub_token(&user)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            let found = state
+                .find_user(&user)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!("URL: {}", sub_url(&state, &token, url_base.as_deref()));
+            if url_base.is_none() {
+                println!(
+                    "SUB_PREFIX — секретный префикс из config/nginx-sub-location.conf.tpl; \
+                     реальный путь выдаётся с --url-base"
+                );
+            }
+            if !found.enabled {
+                println!("внимание: учётка отключена — подписка отдаст 403");
+            }
+            if print {
+                print!(
+                    "{}",
+                    crate::users::subscription_text(&state, found)
+                        .map_err(|error| anyhow::anyhow!("{error}"))?
+                );
+            }
+        }
+        UserCommand::TokenReset { user, url_base } => {
+            let mut state = load_state(state_path)?;
+            let token = state
+                .rotate_sub_token(&user)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            save_state(state_path, &state)?;
+            println!(
+                "новый токен подписки: {}",
+                sub_url(&state, &token, url_base.as_deref())
+            );
+            println!("старый токен отозван");
+        }
+    }
+    Ok(())
+}
+
+/// DNS туннеля по умолчанию — тот же, что у `awg client`.
+const DEFAULT_AWG_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8));
+
+/// Публичный URL подписки. Основа по умолчанию — домен входа и 8443 (тот же
+/// vhost, что у панели) с литералом `SUB_PREFIX`: реальный секретный префикс
+/// знает только nginx, он подставляется `--url-base`.
+fn sub_url(state: &State, token: &str, url_base: Option<&str>) -> String {
+    let base = url_base
+        .map(|base| base.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("https://{}:8443/SUB_PREFIX", state.entrance.domain));
+    format!("{base}/{token}")
+}
+
+/// Запись файла с секретом (клиентский AWG-конфиг) — права 0600.
+fn write_private_file(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut handle = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("запись `{}`", path.display()))?;
+    handle
+        .write_all(content.as_bytes())
+        .with_context(|| format!("запись `{}`", path.display()))?;
+    println!("конфиг записан: {} (0600)", path.display());
+    Ok(())
+}
+
+/// Применяет изменение пользователей: перерендер конфига (валидация xray +
+/// атомарная замена + рестарт юнита) и переприменение AWG. Без `--config` —
+/// ничего (изменяется только состояние), это же нужно тестам.
+fn apply_user_change(
+    state: &State,
+    flags: &ApplyArgs,
+    validators: &dyn ValidatorProvider,
+    restarters: &dyn RestarterProvider,
+    runner: &dyn CommandRunner,
+) -> Result<()> {
+    // Без `--config` меняется только состояние: живой вход (и рестарт xray,
+    // и setconf AWG) не трогается — это и dry-run, и защита от случайного
+    // обрыва сессий.
+    let Some(config) = &flags.config else {
+        println!(
+            "изменено только состояние; применить к живому входу: `vpn-chain render --config <xray.json> --unit xray` и `vpn-chain awg apply`"
+        );
+        return Ok(());
+    };
+    let lists = load_lists(flags.lists.as_deref())?;
+    let validator = validators.validator(&flags.xray);
+    let restarter = restarters.restarter(&flags.unit);
+    let outcome = apply(state, &lists, config, &*validator, &*restarter)
+        .with_context(|| format!("применение конфига `{}`", config.display()))?;
+    println!(
+        "{}",
+        match outcome {
+            ApplyOutcome::Applied => format!("конфиг применён: {}", config.display()),
+            ApplyOutcome::Unchanged => format!("конфиг не изменился: {}", config.display()),
+        }
+    );
+    if !flags.no_awg && state.entrance.awg.is_some() {
+        apply_awg(state, runner).context("применение AWG-интерфейсов")?;
+        println!("AWG-интерфейсы применены");
+    }
+    Ok(())
 }
 
 /// Команда `recover`: демон-восстановитель (см. [`crate::recover`]).
@@ -1266,7 +1631,7 @@ fn cmd_provision(command: ProvisionCommand, runner: &dyn CommandRunner) -> Resul
 mod tests {
     use super::{
         parse_awg_source, AwgCommand, Cli, Command, ExitCommand, FallbackCommand, ForceArg,
-        PanelCommand, ProvisionCommand, RecoverCommand,
+        PanelCommand, ProvisionCommand, RecoverCommand, UserCommand,
     };
     use clap::Parser;
 
@@ -1279,6 +1644,77 @@ mod tests {
             format!("{error:#}").contains("чтение конфига AmneziaWG"),
             "неожиданная ошибка: {error:#}"
         );
+    }
+
+    #[test]
+    fn parses_user_commands() {
+        let cli =
+            Cli::try_parse_from(["vpn-chain", "user", "add", "bob", "--public-key", "K"]).unwrap();
+        match cli.command {
+            Command::User {
+                command:
+                    UserCommand::Add {
+                        name,
+                        public_key,
+                        apply,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, "bob");
+                assert_eq!(public_key.as_deref(), Some("K"));
+                // по умолчанию — без применения к живому входу
+                assert_eq!(apply.config, None);
+                assert_eq!(apply.unit, "xray");
+                assert!(!apply.no_awg);
+            }
+            other => panic!("ожидался user add, получено {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "vpn-chain",
+            "user",
+            "add",
+            "bob",
+            "--config",
+            "/etc/vpn-chain/xray.json",
+            "--unit",
+            "xray",
+            "--no-awg",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::User {
+                command: UserCommand::Add { apply, .. },
+            } => {
+                assert_eq!(
+                    apply.config,
+                    Some(std::path::PathBuf::from("/etc/vpn-chain/xray.json"))
+                );
+                assert!(apply.no_awg);
+            }
+            other => panic!("ожидался user add, получено {other:?}"),
+        }
+
+        for (args, is_expected) in [
+            (vec!["user", "remove", "bob"], true),
+            (vec!["user", "list"], true),
+            (vec!["user", "show", "1"], true),
+            (vec!["user", "rename", "bob", "bobby"], true),
+            (vec!["user", "enable", "bob"], true),
+            (vec!["user", "disable", "bob"], true),
+            (vec!["user", "sub", "bob", "--print"], true),
+            (vec!["user", "token-reset", "bob"], true),
+        ] {
+            let mut full = vec!["vpn-chain"];
+            full.extend(args.iter().copied());
+            let cli = Cli::try_parse_from(&full).unwrap();
+            let parsed = matches!(cli.command, Command::User { .. });
+            assert_eq!(parsed, is_expected, "разбор {args:?}");
+        }
+
+        // у пользователя обязаны быть имя или id — пустой аргумент не проходит
+        assert!(Cli::try_parse_from(["vpn-chain", "user", "remove"]).is_err());
+        assert!(Cli::try_parse_from(["vpn-chain", "user", "no-such-action"]).is_err());
     }
 
     #[test]

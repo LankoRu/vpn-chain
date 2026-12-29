@@ -150,6 +150,8 @@ fn sample_state() -> State {
             reality_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
             awg_public_key: "alice-awg-public-key".to_string(),
             awg_address: "10.9.0.2".parse().unwrap(),
+            enabled: true,
+            sub_token: None,
         }],
         exits: vec![Exit {
             name: "se".to_string(),

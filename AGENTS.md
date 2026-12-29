@@ -97,8 +97,15 @@ VPS**: RU-сайты напрямую, заблокированные — чер
   `server.rs` (routes + force), `html.rs` (htmx-фрагменты), `mod.rs` (serve,
   планировщик обновления). Статика — `assets/htmx.min.js`, `assets/panel.css`
   (`include_str!`).
+- `src/users.rs` (M5) — пользователи RU-входа: операции над state
+  (`add_user`/`remove_user`/`rename_user`/`set_user_enabled`, токены подписки),
+  генерация identity (UUID, AWG-пара, свободный IP подсети), сборка
+  Reality-ссылки и текста подписки; роут панели `GET /sub/<token>`.
+  Накопительного учёта трафика нет (решение 2026-12-29).
 - `config/*.tpl` — systemd-юниты (awg@, fallback, lists timer, recover, panel),
-  `nginx-panel-location.conf.tpl` (фрагмент доступа к панели).
+  `nginx-panel-location.conf.tpl` (фрагмент доступа к панели),
+  `nginx-sub-location.conf.tpl` (наружная выдача подписок M5: проксирует ровно
+  `/sub/<32 hex>` на loopback-панель, без auth_basic).
 - `.github/workflows/ci.yml` — fmt/clippy/test + musl-бинари + auto-release.
 - `tests/` — интеграционные тесты и фикстуры (в т.ч. `access.log`,
   `access-synthetic.log` — реальные строки xray v26.11.9).

@@ -28,6 +28,18 @@ pub fn force_kind(force: ForceMode) -> Option<PathKind> {
 /// таблицами (таблица tproxy — 100, то есть 0x64, ниже этого порога).
 pub const FWMARK_BASE: u32 = 0x100;
 
+/// Длина токена персональной подписки (hex-символы = 16 байт энтропии).
+pub const SUB_TOKEN_LEN: usize = 32;
+
+/// Токен подписки: ровно [`SUB_TOKEN_LEN`] hex-символов (регистр — lower).
+#[must_use]
+pub fn is_sub_token(value: &str) -> bool {
+    value.len() == SUB_TOKEN_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Порт управляющей панели по умолчанию (только loopback).
 pub const DEFAULT_PANEL_PORT: u16 = 8787;
 /// Путь access-лога Xray по умолчанию.
@@ -110,6 +122,45 @@ pub struct User {
     pub awg_public_key: String,
     /// IP-адрес пира на AWG-входе (в подсети [`AwgInbound::subnet`]).
     pub awg_address: IpAddr,
+    /// Учётка активна. `false` — пользователь отсутствует в живом конфиге
+    /// (клиенты Reality и пиры AWG), но сохраняет identity: включение
+    /// возвращает те же ключи, в отличие от ротации `awg client`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Токен персональной подписки (`/sub/<token>`), 32 hex. `None` —
+    /// подписка ещё не выпускалась.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_token: Option<String>,
+}
+
+impl User {
+    /// Пользователь с включённым флагом и без токена подписки — так
+    /// добавляются новые учётки и так пишутся тестовые.
+    #[must_use]
+    pub fn new(
+        id: u64,
+        name: impl Into<String>,
+        reality_uuid: impl Into<String>,
+        awg_public_key: impl Into<String>,
+        awg_address: IpAddr,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            reality_uuid: reality_uuid.into(),
+            awg_public_key: awg_public_key.into(),
+            awg_address,
+            enabled: true,
+            sub_token: None,
+        }
+    }
+
+    /// Email-ярлык клиента Reality: стабилен (по id), поэтому счётчики и
+    /// онлайн-карта панели не разъезжаются при переименовании.
+    #[must_use]
+    pub fn reality_email(&self) -> String {
+        format!("user-{}-reality", self.id)
+    }
 }
 
 /// Зарубежный выход с независимыми путями.
@@ -493,6 +544,14 @@ pub enum StateError {
         peer: IpAddr,
         subnet: IpNet,
     },
+    #[error("id пользователя должен быть больше нуля")]
+    ZeroUserId,
+    #[error("у пользователя `{0}` некорректный токен подписки: нужно 32 hex-символа")]
+    InvalidUserSubToken(String),
+    #[error("токен подписки `{0}` уже используется другой учёткой")]
+    DuplicateUserSubToken(String),
+    #[error("в подсети AWG-входа {0} не осталось свободных адресов пира")]
+    AwgSubnetExhausted(IpNet),
     #[error("есть пользователи, но параметры AWG-входа не заданы")]
     MissingAwgInbound,
 
@@ -623,9 +682,13 @@ impl State {
         let mut reality_uuids = HashSet::new();
         let mut awg_keys = HashSet::new();
         let mut awg_addresses = HashSet::new();
+        let mut sub_tokens = HashSet::new();
         for user in &self.users {
             if user.name.trim().is_empty() {
                 return Err(StateError::EmptyUserName);
+            }
+            if user.id == 0 {
+                return Err(StateError::ZeroUserId);
             }
             if !user_ids.insert(user.id) {
                 return Err(StateError::DuplicateUserId(user.id));
@@ -659,6 +722,14 @@ impl State {
                         peer: user.awg_address,
                         subnet: awg.subnet,
                     });
+                }
+            }
+            if let Some(token) = &user.sub_token {
+                if !is_sub_token(token) {
+                    return Err(StateError::InvalidUserSubToken(user.name.clone()));
+                }
+                if !sub_tokens.insert(token.as_str()) {
+                    return Err(StateError::DuplicateUserSubToken(token.clone()));
                 }
             }
         }
@@ -1094,6 +1165,8 @@ mod tests {
                 reality_uuid: "uuid-alice".to_string(),
                 awg_public_key: "awg-alice".to_string(),
                 awg_address: "10.9.0.2".parse().unwrap(),
+                enabled: true,
+                sub_token: None,
             }],
             exits: vec![sample_exit("se", FWMARK_BASE)],
             pins: vec![Pin {
@@ -1202,6 +1275,8 @@ mod tests {
             reality_uuid: "uuid-bob".to_string(),
             awg_public_key: "awg-bob".to_string(),
             awg_address: "10.9.0.2".parse().unwrap(),
+            enabled: true,
+            sub_token: None,
         });
         assert_eq!(
             state.validate().unwrap_err(),
@@ -1544,6 +1619,8 @@ mod tests {
             reality_uuid: "uuid-bob".to_string(),
             awg_public_key: "awg-bob".to_string(),
             awg_address: "10.9.0.3".parse().unwrap(),
+            enabled: true,
+            sub_token: None,
         });
         assert_eq!(
             state.validate().unwrap_err(),
@@ -1560,6 +1637,8 @@ mod tests {
             reality_uuid: "uuid-alice".to_string(),
             awg_public_key: "awg-bob".to_string(),
             awg_address: "10.9.0.3".parse().unwrap(),
+            enabled: true,
+            sub_token: None,
         });
         assert_eq!(
             state.validate().unwrap_err(),

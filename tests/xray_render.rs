@@ -83,6 +83,8 @@ fn base_state() -> State {
             reality_uuid: "33333333-3333-3333-3333-333333333333".to_string(),
             awg_public_key: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_string(),
             awg_address: "10.9.0.2".parse().unwrap(),
+            enabled: true,
+            sub_token: None,
         }],
         exits: vec![],
         pins: vec![],
@@ -231,6 +233,35 @@ fn matrix() -> Vec<(&'static str, State)> {
     cases.push(("два пина на разные выходы", two_pins));
 
     cases.push(("без выходов", base_state()));
+
+    // M5: несколько пользователей + отключённая учётка (её нет в инбаунде).
+    let mut many_users = base_state();
+    many_users.exits = vec![full_exit("se", 0x100)];
+    many_users.users.push(User {
+        id: 2,
+        name: "bob".to_string(),
+        reality_uuid: "55555555-5555-5555-5555-555555555555".to_string(),
+        awg_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADg=".to_string(),
+        awg_address: "10.9.0.3".parse().unwrap(),
+        enabled: true,
+        sub_token: Some("ab".repeat(16)),
+    });
+    many_users.users.push(User {
+        id: 3,
+        name: "ghost".to_string(),
+        reality_uuid: "66666666-6666-6666-6666-666666666666".to_string(),
+        awg_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg=".to_string(),
+        awg_address: "10.9.0.4".parse().unwrap(),
+        enabled: false,
+        sub_token: None,
+    });
+    cases.push(("три пользователя, один отключён", many_users.clone()));
+
+    let mut disabled_all = many_users;
+    for user in &mut disabled_all.users {
+        user.enabled = false;
+    }
+    cases.push(("все пользователи отключены", disabled_all));
 
     cases
 }

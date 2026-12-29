@@ -300,10 +300,41 @@ fn route_inner<A: XrayApi>(
         ("POST", "/action/pin-add") => pin_add(body, shared, applier, state_path),
         ("POST", "/action/pin-remove") => pin_remove(body, shared, applier, state_path),
         ("POST", "/action/pin-move") => pin_move(body, shared, applier, state_path),
+        // Персональная подписка (M5): секрет — сам токен в пути, поэтому этот
+        // роут отдаётся наружу без basic-auth (см. nginx-sub-location.conf.tpl).
+        ("GET", p) | ("HEAD", p) if p.starts_with("/sub/") => {
+            subscription_reply(&p[5..], state_path)
+        }
         ("POST", _) | ("PUT", _) | ("DELETE", _) | ("PATCH", _) => {
             Reply::text(405, "метод не поддерживается")
         }
         _ => Reply::text(404, "нет такой страницы"),
+    }
+}
+
+/// Ответ подписки: `GET /sub/<token>` (M5).
+///
+/// Состояние читается на каждый запрос — так отзыв получается мгновенным:
+/// удалённый пользователь (или изменённый токен) больше ничего не отдаёт.
+/// Приватных ключей в ответе нет (см. `users::subscription_text`).
+fn subscription_reply(token: &str, state_path: &Path) -> Reply {
+    if !crate::state::is_sub_token(token) {
+        // Не «плохой токен», а «токена нет»: не подсказываем переборщику длину.
+        return Reply::text(404, "подписка не найдена");
+    }
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let Some(user) = state.user_by_sub_token(token) else {
+        return Reply::text(404, "подписка не найдена");
+    };
+    if !user.enabled {
+        return Reply::text(403, "учётка отключена");
+    }
+    match crate::users::subscription_text(&state, user) {
+        Ok(text) => Reply::text(200, text),
+        Err(error) => Reply::text(500, format!("подписка не собрана: {error}")),
     }
 }
 
@@ -733,6 +764,144 @@ mod tests {
             state_path: path.to_path_buf(),
             lists_path: path.parent().unwrap().join("lists.json"),
         }
+    }
+
+    /// Состояние с пользователем, токеном подписки и валидными base64-ключами.
+    fn sub_state(label: &str) -> TempState {
+        let dir = std::env::temp_dir().join(format!("vpn-sub-{}-{label}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = state(label);
+        st.panel.fallback_status_path = dir.join("missing-snapshot.json");
+        let (reality_private, _) = crate::awg::generate_awg_keypair().unwrap();
+        let (awg_private, _) = crate::awg::generate_awg_keypair().unwrap();
+        st.entrance.reality.private_key = reality_private;
+        st.entrance.awg = Some(crate::state::AwgInbound {
+            private_key: awg_private,
+            listen_port: 443,
+            subnet: "10.9.0.0/24".parse().unwrap(),
+            mtu: 1280,
+            obfuscation: Default::default(),
+        });
+        let token = crate::users::new_sub_token().unwrap();
+        st.users = vec![
+            crate::state::User {
+                sub_token: Some(token.clone()),
+                ..crate::state::User::new(
+                    1,
+                    "alice",
+                    "11111111-1111-1111-1111-111111111111",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "10.9.0.2".parse().unwrap(),
+                )
+            },
+            crate::state::User {
+                enabled: false,
+                sub_token: Some(crate::users::new_sub_token().unwrap()),
+                ..crate::state::User::new(
+                    2,
+                    "bob",
+                    "22222222-2222-2222-2222-222222222222",
+                    "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                    "10.9.0.3".parse().unwrap(),
+                )
+            },
+        ];
+        st.validate().expect("состояние подписки валидно");
+        let path = dir.join("state.json");
+        crate::cli::save_state(&path, &st).unwrap();
+        let disabled_token = st.users[1].sub_token.clone().unwrap();
+        std::fs::write(dir.join("disabled-token"), &disabled_token).unwrap();
+        std::fs::write(dir.join("active-token"), &token).unwrap();
+        TempState {
+            path,
+            force_path: dir.join("disabled-token"),
+        }
+    }
+
+    #[test]
+    fn subscription_route_serves_text_and_blocks_disabled_user() {
+        let temp = temp_state("sub");
+        let sub = sub_state("sub");
+        let active =
+            std::fs::read_to_string(sub.path.parent().unwrap().join("active-token")).unwrap();
+        let disabled = std::fs::read_to_string(&sub.force_path).unwrap();
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls, &temp.path));
+
+        let reply = route(
+            "GET",
+            &format!("/sub/{active}"),
+            "",
+            &shared,
+            &lock,
+            &sub.path,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.content_type, "text/plain; charset=utf-8");
+        assert!(reply
+            .body
+            .contains("vless://11111111-1111-1111-1111-111111111111"));
+        assert!(reply.body.contains("flow=xtls-rprx-vision"));
+        // приватных ключей на выдаче нет
+        let state = crate::cli::load_state(&sub.path).unwrap();
+        assert!(!reply.body.contains(&state.entrance.reality.private_key));
+        assert!(!reply
+            .body
+            .contains(&state.entrance.awg.as_ref().unwrap().private_key));
+
+        // отключённый пользователь — 403, identity целы
+        let reply = route(
+            "GET",
+            &format!("/sub/{disabled}"),
+            "",
+            &shared,
+            &lock,
+            &sub.path,
+        );
+        assert_eq!(reply.status, 403);
+
+        // отзыв: удаление пользователя убирает токен из состояния → 404
+        let mut gone = state.clone();
+        gone.remove_user("alice").unwrap();
+        crate::cli::save_state(&sub.path, &gone).unwrap();
+        let reply = route(
+            "GET",
+            &format!("/sub/{active}"),
+            "",
+            &shared,
+            &lock,
+            &sub.path,
+        );
+        assert_eq!(reply.status, 404);
+
+        // мусор в пути — тот же 404, без подсказки о длине
+        let reply = route(
+            "GET",
+            "/sub/нет-такого-токена",
+            "",
+            &shared,
+            &lock,
+            &sub.path,
+        );
+        assert_eq!(reply.status, 404);
+
+        // HEAD не выдаёт тело (route() его вырезает)
+        let reply = route(
+            "HEAD",
+            &format!("/sub/{disabled}"),
+            "",
+            &shared,
+            &lock,
+            &sub.path,
+        );
+        assert_eq!(reply.status, 403);
+        assert!(reply.body.is_empty());
+
+        for path in [sub.path.clone(), sub.force_path.clone()] {
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
     }
 
     #[test]

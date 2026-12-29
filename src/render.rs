@@ -365,12 +365,15 @@ fn reality_inbound(state: &State) -> Value {
     let clients: Vec<Value> = state
         .users
         .iter()
+        // Отключённая учётка (M5) не попадает в клиентов инбаунда; identity
+        // остаются в state и возвращаются при включении без смены ключей.
+        .filter(|user| user.enabled)
         .map(|user| {
             json!({
                 "id": user.reality_uuid,
                 // Стабильный ярлык для stats, не display-имя (D1: identity не
                 // меняется при переименовании).
-                "email": format!("user-{}-reality", user.id),
+                "email": user.reality_email(),
                 "flow": "xtls-rprx-vision",
             })
         })
@@ -610,6 +613,8 @@ mod tests {
                 reality_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
                 awg_public_key: "user-awg-public-key".to_string(),
                 awg_address: "10.9.0.2".parse().unwrap(),
+                enabled: true,
+                sub_token: None,
             }],
             exits: vec![
                 Exit {
@@ -877,6 +882,31 @@ mod tests {
         assert_eq!(clients[0]["id"], "11111111-1111-1111-1111-111111111111");
         assert_eq!(clients[0]["email"], "user-1-reality");
         assert_eq!(clients[0]["flow"], "xtls-rprx-vision");
+    }
+
+    #[test]
+    fn reality_inbound_skips_disabled_user() {
+        // M5: отключённая учётка не попадает в клиентов инбаунда.
+        let mut state = sample_state();
+        state.users.push(User {
+            id: 2,
+            name: "bob".to_string(),
+            reality_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+            awg_public_key: "user-bob-awg-public-key".to_string(),
+            awg_address: "10.9.0.3".parse().unwrap(),
+            enabled: false,
+            sub_token: None,
+        });
+        let config = render_value(&state, &sample_lists()).expect("рендер");
+        let inbound = inbound(&config, "reality-in");
+        let clients = inbound["settings"]["clients"].as_array().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0]["email"], "user-1-reality");
+        let emails: Vec<&str> = clients
+            .iter()
+            .map(|client| client["email"].as_str().unwrap_or_default())
+            .collect();
+        assert!(!emails.contains(&"user-2-reality"));
     }
 
     #[test]

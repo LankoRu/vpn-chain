@@ -1,29 +1,65 @@
 # Tasks
 
-Реализация M5 (пользователи + статистика). Локальная работа + мок-тесты;
-изменения на RU-сервере — только по команде пользователя.
+Реализация M5 (пользователи + персональные подписки). Учёт трафика снят с
+объёма по решению пользователя (2026-12-29) — см. proposal/Out of scope.
+Локальная работа + мок-тесты; изменения на RU-сервере — только по команде.
 
 ## 1. Модель пользователей в state
 
-- [ ] 1.1 Расширить State: users (id, name, reality_uuid, awg_public_key, awg_address, enabled) + валидация уникальности id/имён/UUID/ключей/IP. Проверка: юнит-тесты round-trip/валидации.
-- [ ] 1.2 Операции add_user/remove_user/rename с идемпотентностью и генерацией identity (uuid, awg-ключи, свободный IP подсети). Проверка: тесты на temp-state (моки генерации).
+- [x] 1.1 Модель `User` (id, name, reality_uuid, awg_public_key, awg_address) +
+      валидация уникальности id/имён/UUID/ключей/IP. *Уже было из M1/M3
+      (`src/state.rs`); проверено тестами round-trip/валидации.*
+- [x] 1.2 Новые поля со значениями по умолчанию: `enabled` (true) и
+      `sub_token` (Option); валидация токена (длина/уникальность).
+      Проверка: юнит-тесты round-trip + чтение state без новых полей.
+- [x] 1.3 Операции `add_user`/`remove_user`/`rename_user`/`set_user_enabled`/
+      `ensure_sub_token`/`rotate_sub_token` (клон → mutation → validate →
+      замена) с генерацией identity: UUID, AWG-пара, свободный IP подсети,
+      следующий id. Проверка: тесты на temp-state (ошибки/идемпотентность,
+      заполнение подсети, отсутствие client-ключа в state).
 
 ## 2. CLI user
 
-- [ ] 2.1 `vpn-chain user add/remove/list/show` поверх state: add → render+apply + awg apply; remove → то же; идемпотентность/ошибки. Проверка: интеграционные тесты на temp-state с мок-раннером.
+- [x] 2.1 `vpn-chain user add/remove/list/show/rename/enable/disable/sub/
+      token-reset` поверх state; с `--config/--unit` — render+apply и
+      `apply_awg`, иначе — только state с подсказкой следующего шага.
+      Проверка: интеграционные тесты на temp-state с mock-раннером/
+      валидатором/рестартером.
 
-## 3. Учёт трафика
+## 3. Рендер и AWG-применение
 
-- [ ] 3.1 SQLite-схема (rusqlite): users/identities/traffic_deltas + миграция из state; retention 90 дней. Проверка: тесты на temp-db.
-- [ ] 3.2 Коллекторы: xray stats (по email `user-<id>-reality`), awg show transfer (по ключу пира); дельты от cumulative + обработка сброса. Проверка: мок-тесты (сброс, новые юзеры, сумма per user).
-- [ ] 3.3 `vpn-chain stats collect` и `vpn-chain stats [--user] [--period]`; таймер сбора ~5 мин. Проверка: тесты агрегации по двум сервисам.
+- [x] 3.1 Фильтр `enabled` в Reality-клиентах (`reality_inbound`). Проверка:
+      тест рендера — отключённый пользователь отсутствует, `xray run -test`
+      проходит.
+- [x] 3.2 Фильтр `enabled` в пирах AWG-входа (`entrance_setconf`). Проверка:
+      тест setconf + существующий `tests/awg_apply.rs`.
 
 ## 4. Персональные подписки
 
-- [ ] 4.1 Токены подписок на пользователя; `/sub/<token-user>` (nginx-заглушка + генерация файлов) — reality+awg; отзыв при удалении (404). Проверка: тесты генерации/отзыва; nginx-конфиг шаблон.
+- [x] 4.1 Сборка Reality-ссылки входа (pbk из `x25519_public`, sni/host =
+      domain входа, sid, flow, fp) и текста подписки (ссылка + параметры
+      AWG-входа). Проверка: юнит-тест на фикстуре state (round-trip через
+      `parsers::parse_vless`).
+- [x] 4.2 `user sub <name|id>` — ленивая выдача токена + печать подписки и
+      URL; `user token-reset <name|id>` — новый токен. Проверка: CLI-тесты
+      (токен стабилен между вызовами, reset меняет путь).
+- [x] 4.3 Роут панели `GET /sub/<token>`: 200 (текст), 404 (нет такого
+      токена / пользователь удалён), 403 (отключённый). Проверка: тесты
+      `panel::server::route`.
+- [x] 4.4 Шаблон `config/nginx-sub-location.conf.tpl` (секретный префикс, без
+      `auth_basic`, `limit_req`, `proxy_pass` на loopback, `access_log off`).
+      Проверка: конвенция как в `nginx-panel-location.conf.tpl`; `nginx -t` —
+      на сервере по команде.
 
 ## 5. Совместимость и приёмка
 
-- [ ] 5.1 Миграция текущей единственной учётки — ключи не менять, Reality/AWG продолжают работать. Проверка: тест миграции.
-- [ ] 5.2 Полный прогон cargo test + clippy --all-targets -D warnings + fmt + xray -test. Проверка: зелёные.
-- [ ] 5.3 (по команде) Применить на RU-сервере и проверить: user add/remove, stats, подписка.
+- [x] 5.1 Миграция текущей единственной учётки: state до M5 читается, ключи и
+      рендер не меняются. Проверка: тест на фикстуре без новых полей.
+- [x] 5.2 Обновить `README.md`/`docs/` (раздел пользователей и подписок) и
+      `AGENTS.md` (структура: `src/users.rs`, новый шаблон nginx).
+- [x] 5.3 Полный прогон: `cargo fmt`, `cargo clippy --all-targets -- -D
+      warnings`, `cargo test`, `xray run -test` на сгенерированном конфиге.
+      Проверка: зелёные.
+- [ ] 5.4 (по команде) Применить на RU-сервере: `user add`, `user sub`,
+      `user disable/enable`, `user remove` — проверить подписку через nginx и
+      работоспособность существующего устройства.

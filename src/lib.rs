@@ -12,6 +12,7 @@ pub mod provision;
 pub mod recover;
 pub mod render;
 pub mod state;
+pub mod users;
 
 pub use apply::{
     apply, ApplyError, ApplyOutcome, ConfigValidator, ServiceRestarter, SystemctlRestarter,
@@ -23,8 +24,9 @@ pub use awg_apply::{
     CommandRunner, SystemCommandRunner, ENTRANCE_IFACE,
 };
 pub use cli::{
-    run, run_with_runner, AwgCommand, Cli, Command, ExitCommand, ForceArg, RestarterProvider,
-    SystemRestarterProvider, SystemValidatorProvider, ValidatorProvider,
+    run, run_with_runner, ApplyArgs, AwgCommand, Cli, Command, ExitCommand, ForceArg,
+    RestarterProvider, SystemRestarterProvider, SystemValidatorProvider, UserCommand,
+    ValidatorProvider,
 };
 pub use lists::{
     default_sources, download_lists, meta_path, parse_cidr_list, parse_domain_list, refresh_lists,
@@ -38,6 +40,10 @@ pub use parsers::{
 };
 pub use render::{render, render_value, Lists, RenderError};
 pub use state::{
-    AwgInbound, AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Pin, Probes, RealityInbound,
-    RealityPath, State, StateError, User, XhttpPath,
+    is_sub_token, AwgInbound, AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Pin, Probes,
+    RealityInbound, RealityPath, State, StateError, User, XhttpPath, SUB_TOKEN_LEN,
+};
+pub use users::{
+    issue_user, new_sub_token, new_uuid, reality_link, subscription_text, IssuedUser, UserDraft,
+    UserError,
 };
