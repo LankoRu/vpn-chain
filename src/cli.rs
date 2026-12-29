@@ -23,7 +23,7 @@ use crate::lists::{UpdatePaths, UreqFetcher};
 use crate::parsers::{parse_awg_conf, parse_vless, parse_vpn_link, VlessPath, MAX_VPN_LINK};
 use crate::render::Lists;
 use crate::state::{
-    DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, State, FWMARK_BASE,
+    DefaultRoute, Entrance, Exit, ForceMode, Panel, Probes, RealityInbound, State, FWMARK_BASE,
 };
 
 /// Управление цепочкой прокси vpn-chain.
@@ -116,6 +116,11 @@ pub enum Command {
         #[command(subcommand)]
         command: FallbackCommand,
     },
+    /// Управляющая панель входа: каналы и подключения (M9).
+    Panel {
+        #[command(subcommand)]
+        command: PanelCommand,
+    },
     /// Настроить уже поднятый AWG-интерфейс (вызывается юнитом
     /// `vpn-chain-awg@` как ExecStartPost после `amneziawg-go -f %i`).
     AwgSetup {
@@ -196,6 +201,9 @@ pub enum FallbackCommand {
         /// Адрес API xray.
         #[arg(long, default_value = "127.0.0.1:10085")]
         api: String,
+        /// Куда писать снимок состояния для панели; пусто — не писать.
+        #[arg(long, default_value = "/run/vpn-chain/fallback-status.json")]
+        status_file: PathBuf,
     },
 }
 
@@ -238,6 +246,45 @@ pub enum ExitCommand {
     List,
     /// Показать выход.
     Show { name: String },
+    /// Закрепить выход за протоколом (или снять закрепление) без перезапуска
+    /// xray: live-override балансировщика + запись в состояние.
+    Force {
+        /// Имя выхода.
+        name: String,
+        /// Режим: auto | reality | xhttp | awg.
+        #[arg(value_enum)]
+        force: ForceArg,
+    },
+}
+
+/// Подкоманды управляющей панели (M9).
+#[derive(Debug, Subcommand)]
+pub enum PanelCommand {
+    /// Запустить HTTP-сервер панели (для systemd-юнита).
+    Serve {
+        /// Адрес прослушивания; только loopback, если не задан
+        /// `--allow-non-loopback`.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// Бинарь xray для `xray api`.
+        #[arg(long, default_value = "xray")]
+        xray: PathBuf,
+        /// Адрес API xray.
+        #[arg(long, default_value = "127.0.0.1:10085")]
+        api: String,
+        /// Разрешить слушать непубличный адрес (исключение, не для сервера).
+        #[arg(long)]
+        allow_non_loopback: bool,
+    },
+    /// Напечатать снимок панели в JSON (скрипты, отладка, приёмка).
+    Snapshot {
+        /// Бинарь xray для `xray api`.
+        #[arg(long, default_value = "xray")]
+        xray: PathBuf,
+        /// Адрес API xray.
+        #[arg(long, default_value = "127.0.0.1:10085")]
+        api: String,
+    },
 }
 
 /// Режим выбора протокола выхода в CLI.
@@ -368,6 +415,7 @@ pub fn run_with_runner(
             restarters,
         ),
         Command::Exit { command } => cmd_exit(&state_path, command),
+        Command::Panel { command } => cmd_panel(&state_path, command),
         Command::Provision { command } => cmd_provision(command, runner),
         Command::Awg { command } => cmd_awg(&state_path, command, runner),
         Command::AwgSetup { iface } => cmd_awg_setup(&state_path, &iface, runner),
@@ -414,6 +462,7 @@ fn cmd_init(
             timeout: "10s".to_string(),
         },
         default_route: DefaultRoute::Balancer,
+        panel: Panel::default(),
     };
     state
         .validate()
@@ -548,6 +597,22 @@ fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("выход `{name}` не найден"))?;
             let json = serde_json::to_string_pretty(exit)?;
             println!("{json}");
+            Ok(())
+        }
+        ExitCommand::Force { name, force } => {
+            // Тот же путь, что и у панели: live-override + запись состояния.
+            let mut applier = crate::panel::server::ForceApplier {
+                api: crate::panel::status::XrayCliApi {
+                    runner: crate::awg_apply::SystemCommandRunner,
+                    xray_bin: std::path::PathBuf::from("xray"),
+                    server: "127.0.0.1:10085".to_string(),
+                },
+                state_path: state_path.to_path_buf(),
+            };
+            applier
+                .apply(&name, ForceMode::from(force))
+                .map_err(anyhow::Error::msg)?;
+            println!("выход `{name}`: force = {:?}", ForceMode::from(force));
             Ok(())
         }
     }
@@ -715,10 +780,15 @@ fn cmd_recover(
 /// Команда `fallback`: контроллер перебора (см. [`crate::fallback`]).
 fn cmd_fallback(state_path: &Path, command: FallbackCommand) -> Result<()> {
     use crate::fallback::{
-        parse_probe_interval, FallbackConfig, FallbackController, SocksHttpGetProbe,
-        XrayBalancerOverride, RECONCILE_EVERY_TICKS,
+        parse_probe_interval, write_snapshot, FallbackConfig, FallbackController,
+        SocksHttpGetProbe, XrayBalancerOverride, RECONCILE_EVERY_TICKS,
     };
-    let FallbackCommand::Run { once, xray, api } = command;
+    let FallbackCommand::Run {
+        once,
+        xray,
+        api,
+        status_file,
+    } = command;
     let state = load_state(state_path)?;
     let interval = parse_probe_interval(&state.probes.interval)
         .context("некорректный probes.interval в состоянии")?;
@@ -737,6 +807,13 @@ fn cmd_fallback(state_path: &Path, command: FallbackCommand) -> Result<()> {
     let mut controller =
         FallbackController::new(&state, FallbackConfig::default()).map_err(anyhow::Error::msg)?;
     loop {
+        // Смена force из панели/CLI происходит без перерендера конфига —
+        // перечитываем состояние и подтягиваем режимы в контроллер.
+        if let Ok(fresh) = load_state(state_path) {
+            if let Err(e) = controller.sync_state(&fresh) {
+                eprintln!("fallback: состояние изменилось схемы проб: {e}");
+            }
+        }
         let events = controller.tick(&probe, &mut override_api);
         for event in events {
             eprintln!(
@@ -746,6 +823,12 @@ fn cmd_fallback(state_path: &Path, command: FallbackCommand) -> Result<()> {
                 event.to.unwrap_or_else(|| "fallback-конфига".to_string()),
                 event.reason
             );
+        }
+        if !status_file.as_os_str().is_empty() {
+            let snapshot = controller.snapshot(std::time::SystemTime::now());
+            if let Err(e) = write_snapshot(&status_file, &snapshot) {
+                eprintln!("fallback: {e}");
+            }
         }
         if controller.tick_count() % RECONCILE_EVERY_TICKS == 0 {
             controller.reassert(&mut override_api);
@@ -760,6 +843,42 @@ fn cmd_fallback(state_path: &Path, command: FallbackCommand) -> Result<()> {
             return Ok(());
         }
         std::thread::sleep(interval);
+    }
+}
+
+/// Команды панели (M9): сервер наблюдения и одноразовый снимок в JSON.
+fn cmd_panel(state_path: &Path, command: PanelCommand) -> Result<()> {
+    match command {
+        PanelCommand::Serve {
+            bind,
+            xray,
+            api,
+            allow_non_loopback,
+        } => crate::panel::serve(&crate::panel::PanelOptions {
+            state_path: state_path.to_path_buf(),
+            bind,
+            xray_bin: xray,
+            api,
+            allow_non_loopback,
+        }),
+        PanelCommand::Snapshot { xray, api } => {
+            let state = load_state(state_path)?;
+            let offset =
+                crate::panel::status::local_offset_secs(&crate::awg_apply::SystemCommandRunner);
+            let mut api = crate::panel::status::XrayCliApi {
+                runner: crate::awg_apply::SystemCommandRunner,
+                xray_bin: xray,
+                server: api,
+            };
+            let status = crate::panel::status::collect(
+                &state,
+                &mut api,
+                crate::panel::accesslog::now_ms(),
+                offset,
+            );
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
+        }
     }
 }
 
@@ -956,8 +1075,8 @@ fn cmd_provision(command: ProvisionCommand, runner: &dyn CommandRunner) -> Resul
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_awg_source, AwgCommand, Cli, Command, ExitCommand, FallbackCommand, ProvisionCommand,
-        RecoverCommand,
+        parse_awg_source, AwgCommand, Cli, Command, ExitCommand, FallbackCommand, ForceArg,
+        PanelCommand, ProvisionCommand, RecoverCommand,
     };
     use clap::Parser;
 
@@ -1092,8 +1211,100 @@ mod tests {
                     once: true,
                     ref xray,
                     ref api,
+                    ref status_file,
                 }
-            } if xray.display().to_string() == "/usr/local/bin/xray" && api == "127.0.0.1:10085"
+            } if xray.display().to_string() == "/usr/local/bin/xray"
+                && api == "127.0.0.1:10085"
+                && status_file.display().to_string() == "/run/vpn-chain/fallback-status.json"
+        ));
+    }
+
+    #[test]
+    fn parses_panel_serve_and_snapshot() {
+        let cli = Cli::try_parse_from([
+            "vpn-chain",
+            "panel",
+            "serve",
+            "--bind",
+            "127.0.0.1:9000",
+            "--api",
+            "127.0.0.1:10085",
+            "--allow-non-loopback",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Panel {
+                command: PanelCommand::Serve {
+                    ref bind,
+                    allow_non_loopback: true,
+                    ref api,
+                    ..
+                }
+            } if bind == "127.0.0.1:9000" && api == "127.0.0.1:10085"
+        ));
+
+        let cli = Cli::try_parse_from(["vpn-chain", "panel", "snapshot"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Panel {
+                command: PanelCommand::Snapshot { .. }
+            }
+        ));
+        // дефолты: loopback и стандартный порт
+        let cli = Cli::try_parse_from(["vpn-chain", "panel", "serve"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Panel {
+                command: PanelCommand::Serve {
+                    ref bind,
+                    allow_non_loopback: false,
+                    ..
+                }
+            } if bind == "127.0.0.1:8787"
+        ));
+    }
+
+    #[test]
+    fn parses_exit_force() {
+        let cli = Cli::try_parse_from(["vpn-chain", "exit", "force", "se", "xhttp"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Exit {
+                command: ExitCommand::Force { ref name, force: ForceArg::Xhttp }
+            } if name == "se"
+        ));
+        let cli = Cli::try_parse_from(["vpn-chain", "exit", "force", "se", "auto"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Exit {
+                command: ExitCommand::Force {
+                    force: ForceArg::Auto,
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["vpn-chain", "exit", "force", "se", "udp"]).is_err());
+    }
+
+    #[test]
+    fn parses_fallback_status_file_override() {
+        let cli = Cli::try_parse_from([
+            "vpn-chain",
+            "fallback",
+            "run",
+            "--status-file",
+            "/tmp/fb.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fallback {
+                command: FallbackCommand::Run {
+                    ref status_file,
+                    ..
+                }
+            } if status_file.display().to_string() == "/tmp/fb.json"
         ));
     }
 

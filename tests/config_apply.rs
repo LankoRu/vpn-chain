@@ -10,11 +10,22 @@ use vpn_chain::apply::{
 };
 use vpn_chain::render::{render, Lists};
 use vpn_chain::state::{
-    AwgInbound, DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, RealityPath,
-    State, User,
+    AwgInbound, DefaultRoute, Entrance, Exit, ForceMode, Panel, Probes, RealityInbound,
+    RealityPath, State, User,
 };
 
 fn sample_state() -> State {
+    let mut state = sample_state_with_default_log();
+    // Access-лог по умолчанию пишется в /var/log/vpn-chain — в тестах (CI без
+    // root) уводим его во временный каталог. Суффикс уникальный: параллельные
+    // тесты не удаляют каталог друг друга (temp_dir делает remove_dir_all).
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.panel.access_log.path = temp_dir(&format!("access-{n}")).join("access.log");
+    state
+}
+
+fn sample_state_with_default_log() -> State {
     State {
         entrance: Entrance {
             domain: "vpn.example.org".to_string(),
@@ -66,6 +77,7 @@ fn sample_state() -> State {
             timeout: "10s".to_string(),
         },
         default_route: DefaultRoute::Balancer,
+        panel: Panel::default(),
     }
 }
 
@@ -287,5 +299,54 @@ fn restart_failure_is_returned_after_replace() {
     // Конфиг уже заменён (замена атомарна и произошла до рестарта).
     assert!(target.exists());
     assert_eq!(restarter.calls(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Xray открывает access-лог при старте и падает без каталога, поэтому apply
+/// обязан создать каталог логов до валидации и рестарта.
+#[test]
+fn apply_creates_missing_access_log_dir() {
+    let dir = temp_dir("logdir");
+    let target = dir.join("xray.json");
+    let mut state = sample_state_with_default_log();
+    state.panel.access_log.path = dir.join("logs").join("access.log");
+    let _ = std::fs::remove_dir_all(dir.join("logs"));
+    assert!(!dir.join("logs").exists());
+
+    let validator = MockValidator::new(false);
+    let restarter = MockRestarter::new(false);
+    let outcome = apply(&state, &lists(), &target, &validator, &restarter).unwrap();
+
+    assert_eq!(outcome, ApplyOutcome::Applied);
+    assert!(dir.join("logs/access.log").parent().unwrap().exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(dir.join("logs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Выключенный access-лог: каталог не создаётся, рестарт не зависит от него.
+#[test]
+fn apply_skips_access_log_dir_when_disabled() {
+    let dir = temp_dir("logdir-off");
+    let target = dir.join("xray.json");
+    let mut state = sample_state_with_default_log();
+    state.panel.access_log.enabled = false;
+    state.panel.access_log.path = dir.join("logs2").join("access.log");
+
+    let validator = MockValidator::new(false);
+    let restarter = MockRestarter::new(false);
+    apply(&state, &lists(), &target, &validator, &restarter).unwrap();
+
+    assert!(!dir.join("logs2").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -18,7 +18,7 @@ use vpn_chain::lists::{
     SourceTarget, UpdatePaths,
 };
 use vpn_chain::render::Lists;
-use vpn_chain::state::{DefaultRoute, Entrance, Probes, RealityInbound, State};
+use vpn_chain::state::{AccessLog, DefaultRoute, Entrance, Panel, Probes, RealityInbound, State};
 
 const CIDR_FIXTURE: &str = include_str!("fixtures/lists/cidr.lst");
 const DOMAINS_FIXTURE: &str = include_str!("fixtures/lists/domains.lst");
@@ -178,6 +178,15 @@ fn sample_state() -> State {
             timeout: "10s".to_string(),
         },
         default_route: DefaultRoute::Balancer,
+        panel: Panel {
+            // Тесты `update` не про access-лог: путь по умолчанию требует
+            // привилегированного /var/log, а xray -test открывает файл лога.
+            access_log: AccessLog {
+                enabled: false,
+                ..AccessLog::default()
+            },
+            ..Panel::default()
+        },
     }
 }
 

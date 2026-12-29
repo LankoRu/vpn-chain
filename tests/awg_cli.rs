@@ -15,7 +15,7 @@ use vpn_chain::cli::{
 };
 use vpn_chain::parsers::parse_awg_conf;
 use vpn_chain::state::{
-    AwgInbound, DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, State, User,
+    AwgInbound, DefaultRoute, Entrance, Exit, ForceMode, Panel, Probes, RealityInbound, State, User,
 };
 
 const AWG_CONF: &str = include_str!("fixtures/awg.conf");
@@ -169,6 +169,7 @@ fn sample_state() -> State {
             timeout: "10s".to_string(),
         },
         default_route: DefaultRoute::Balancer,
+        panel: Panel::default(),
     }
 }
 

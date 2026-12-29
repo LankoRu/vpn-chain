@@ -6,6 +6,7 @@ pub mod awg_apply;
 pub mod cli;
 pub mod fallback;
 pub mod lists;
+pub mod panel;
 pub mod parsers;
 pub mod provision;
 pub mod recover;

@@ -169,7 +169,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::parsers::parse_awg_conf;
-    use crate::state::{AwgInbound, DefaultRoute, Entrance, Probes, RealityInbound, User};
+    use crate::state::{AwgInbound, DefaultRoute, Entrance, Panel, Probes, RealityInbound, User};
 
     const AWG_CONF: &str = include_str!("../tests/fixtures/awg.conf");
 
@@ -221,6 +221,7 @@ mod tests {
                 timeout: "10s".to_string(),
             },
             default_route: DefaultRoute::Balancer,
+            panel: Panel::default(),
         }
     }
 

@@ -4,6 +4,8 @@ __pycache__/
 .DS_Store
 .tmp/
 *.log
+# фикстуры парсера access-лога панели (реальные строки xray) — трекаются
+!tests/fixtures/*.log
 .pi/
 /target/
 .tmp/

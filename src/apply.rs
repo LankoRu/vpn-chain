@@ -39,6 +39,8 @@ pub enum ApplyError {
     Validation(String),
     #[error("атомарная замена конфига `{path}`: {source}")]
     Replace { path: PathBuf, source: io::Error },
+    #[error("подготовка каталога access-лога `{path}`: {source}")]
+    AccessLogDir { path: PathBuf, source: io::Error },
     #[error("рестарт сервиса: {0}")]
     Restart(String),
 }
@@ -70,6 +72,11 @@ pub fn apply<V: ConfigValidator + ?Sized, R: ServiceRestarter + ?Sized>(
     // Рендер валидирует состояние; при ошибке файловая система не затрагивается.
     let rendered = render(state, lists)?;
 
+    // Xray открывает access-лог при старте и падает, если каталога нет
+    // (проверено на pinned v26.11.9), поэтому каталог создаётся до валидации
+    // и рестарта. Права 0700: в логе — адреса клиентов и назначения.
+    ensure_access_log_dir(state)?;
+
     // Идемпотентность: тот же рендер уже на месте — рестарт не нужен.
     if read_target(target)? == Some(rendered.clone().into_bytes()) {
         return Ok(ApplyOutcome::Unchanged);
@@ -98,6 +105,30 @@ pub fn apply<V: ConfigValidator + ?Sized, R: ServiceRestarter + ?Sized>(
 
     restarter.restart().map_err(ApplyError::Restart)?;
     Ok(ApplyOutcome::Applied)
+}
+
+/// Создаёт каталог access-лога (0700), если лог включён в состоянии.
+fn ensure_access_log_dir(state: &State) -> Result<(), ApplyError> {
+    if !state.panel.access_log.enabled {
+        return Ok(());
+    }
+    let path = state.panel.access_log.path.clone();
+    let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if dir.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|source| ApplyError::AccessLogDir {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 fn read_target(path: &Path) -> Result<Option<Vec<u8>>, ApplyError> {

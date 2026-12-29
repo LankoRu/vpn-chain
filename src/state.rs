@@ -7,15 +7,33 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Вид пути, закреплённый режимом force (None — перебор очереди).
+pub fn force_kind(force: ForceMode) -> Option<PathKind> {
+    match force {
+        ForceMode::Auto => None,
+        ForceMode::Reality => Some(PathKind::Reality),
+        ForceMode::Xhttp => Some(PathKind::Xhttp),
+        ForceMode::Awg => Some(PathKind::Awg),
+    }
+}
+
 /// Минимальный fwmark выхода: младшие марки заняты tproxy и служебными
 /// таблицами (таблица tproxy — 100, то есть 0x64, ниже этого порога).
 pub const FWMARK_BASE: u32 = 0x100;
+
+/// Порт управляющей панели по умолчанию (только loopback).
+pub const DEFAULT_PANEL_PORT: u16 = 8787;
+/// Путь access-лога Xray по умолчанию.
+pub const DEFAULT_ACCESS_LOG_PATH: &str = "/var/log/vpn-chain/access.log";
+/// Путь снимка состояния контроллера перебора по умолчанию.
+pub const DEFAULT_FALLBACK_STATUS_PATH: &str = "/run/vpn-chain/fallback-status.json";
 
 /// Полное состояние цепочки.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +48,10 @@ pub struct State {
     pub custom_blocked: Vec<String>,
     pub probes: Probes,
     pub default_route: DefaultRoute,
+    /// Управляющая панель (M9). Отсутствует в старых state.json — берутся
+    /// значения по умолчанию.
+    #[serde(default)]
+    pub panel: Panel,
 }
 
 /// Вход на русском VPS.
@@ -321,6 +343,101 @@ pub struct Pin {
     pub exit: String,
 }
 
+/// Параметры управляющей панели и источников её данных (M9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Panel {
+    /// Доступна ли панель (сервис всё равно поднимается только на loopback).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Порт HTTP на loopback.
+    #[serde(default = "default_panel_port")]
+    pub port: u16,
+    /// Access-лог Xray — источник бегущего списка подключений.
+    #[serde(default)]
+    pub access_log: AccessLog,
+    /// Сколько записей подключений держать в памяти (кольцо).
+    #[serde(default = "default_ring_size")]
+    pub ring_size: usize,
+    /// Как часто обновлять снимок источников, сек (TTL кэша).
+    #[serde(default = "default_status_ttl")]
+    pub status_ttl_secs: u64,
+    /// Возраст снимка контроллера, после которого он устарел, сек.
+    #[serde(default = "default_stale_after")]
+    pub stale_after_secs: u64,
+    /// Порог ротации access-лога, МиБ.
+    #[serde(default = "default_rotate_mib")]
+    pub rotate_mib: u64,
+    /// Путь снимка состояния контроллера перебора.
+    #[serde(default = "default_fallback_status_path")]
+    pub fallback_status_path: PathBuf,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: DEFAULT_PANEL_PORT,
+            access_log: AccessLog::default(),
+            ring_size: default_ring_size(),
+            status_ttl_secs: default_status_ttl(),
+            stale_after_secs: default_stale_after(),
+            rotate_mib: default_rotate_mib(),
+            fallback_status_path: PathBuf::from(DEFAULT_FALLBACK_STATUS_PATH),
+        }
+    }
+}
+
+/// Access-лог входа: включение и путь.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessLog {
+    /// Писать `log.access` в рендере (по умолчанию включено).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_access_log_path")]
+    pub path: PathBuf,
+}
+
+impl Default for AccessLog {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: PathBuf::from(DEFAULT_ACCESS_LOG_PATH),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_panel_port() -> u16 {
+    DEFAULT_PANEL_PORT
+}
+
+fn default_access_log_path() -> PathBuf {
+    PathBuf::from(DEFAULT_ACCESS_LOG_PATH)
+}
+
+fn default_ring_size() -> usize {
+    300
+}
+
+fn default_status_ttl() -> u64 {
+    2
+}
+
+fn default_stale_after() -> u64 {
+    90
+}
+
+fn default_rotate_mib() -> u64 {
+    8
+}
+
+fn default_fallback_status_path() -> PathBuf {
+    PathBuf::from(DEFAULT_FALLBACK_STATUS_PATH)
+}
+
 /// Параметры проб наблюдателя.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Probes {
@@ -378,6 +495,13 @@ pub enum StateError {
     },
     #[error("есть пользователи, но параметры AWG-входа не заданы")]
     MissingAwgInbound,
+
+    #[error("панель: порт не задан")]
+    ZeroPanelPort,
+    #[error("панель: путь access-лога не задан")]
+    EmptyAccessLogPath,
+    #[error("панель: {0} должен быть больше нуля")]
+    ZeroPanelValue(&'static str),
 
     #[error("AWG-вход: приватный ключ не задан")]
     EmptyAwgPrivateKey,
@@ -471,6 +595,24 @@ impl State {
         // Пользователь без AWG-входа не имеет пира: состояние неполно.
         if !self.users.is_empty() && self.entrance.awg.is_none() {
             return Err(StateError::MissingAwgInbound);
+        }
+
+        // Панель (M9): только значения, без которых источники данных врут.
+        if self.panel.port == 0 {
+            return Err(StateError::ZeroPanelPort);
+        }
+        if self.panel.access_log.enabled && self.panel.access_log.path.as_os_str().is_empty() {
+            return Err(StateError::EmptyAccessLogPath);
+        }
+        for (name, value) in [
+            ("ring_size", self.panel.ring_size as u64),
+            ("status_ttl_secs", self.panel.status_ttl_secs),
+            ("stale_after_secs", self.panel.stale_after_secs),
+            ("rotate_mib", self.panel.rotate_mib),
+        ] {
+            if value == 0 {
+                return Err(StateError::ZeroPanelValue(name));
+            }
         }
 
         let mut user_names = HashSet::new();
@@ -570,6 +712,29 @@ impl State {
             });
         }
 
+        Ok(())
+    }
+
+    /// Меняет режим force выхода (общий код для CLI и панели, M9). При
+    /// отсутствии такого пути у выхода состояние не меняется.
+    pub fn set_force(&mut self, name: &str, force: ForceMode) -> Result<(), StateError> {
+        let mut candidate = self.clone();
+        let exit = candidate
+            .exits
+            .iter_mut()
+            .find(|exit| exit.name == name)
+            .ok_or_else(|| StateError::ExitNotFound(name.to_string()))?;
+        if let Some(kind) = force_kind(force) {
+            if !exit.has_path(kind) {
+                return Err(StateError::ForcedPathMissing {
+                    name: name.to_string(),
+                    mode: force,
+                });
+            }
+        }
+        exit.force = force;
+        candidate.validate()?;
+        *self = candidate;
         Ok(())
     }
 
@@ -896,6 +1061,7 @@ mod tests {
                 timeout: "10s".to_string(),
             },
             default_route: DefaultRoute::Balancer,
+            panel: Panel::default(),
         }
     }
 
@@ -1339,5 +1505,63 @@ mod tests {
                 field: "custom_blocked"
             }
         );
+    }
+
+    #[test]
+    fn panel_section_defaults_and_validation() {
+        // старый state.json без секции panel читается с дефолтами
+        let json = serde_json::to_string(&sample_state()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["panel"]["port"], DEFAULT_PANEL_PORT);
+        assert_eq!(value["panel"]["access_log"]["enabled"], true);
+        assert_eq!(
+            value["panel"]["access_log"]["path"],
+            DEFAULT_ACCESS_LOG_PATH
+        );
+        assert_eq!(value["panel"]["ring_size"], 300);
+        // state.json без секции panel (формат до M9) читается с дефолтами
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove("panel");
+        let from_legacy: State = serde_json::from_value(legacy).unwrap();
+        assert_eq!(from_legacy.panel, Panel::default());
+        from_legacy.validate().unwrap();
+
+        // валидация: нулевой порт, пустой путь лога, нулевые размеры
+        let mut state = sample_state();
+        state.panel.port = 0;
+        assert!(matches!(state.validate(), Err(StateError::ZeroPanelPort)));
+        state.panel.port = DEFAULT_PANEL_PORT;
+        state.panel.access_log.path = PathBuf::new();
+        assert!(matches!(
+            state.validate(),
+            Err(StateError::EmptyAccessLogPath)
+        ));
+        state.panel.access_log.enabled = false;
+        state.validate().unwrap();
+        state.panel.access_log.enabled = true;
+        state.panel.access_log.path = PathBuf::from("/var/log/vpn-chain/access.log");
+        state.panel.ring_size = 0;
+        assert!(matches!(
+            state.validate(),
+            Err(StateError::ZeroPanelValue("ring_size"))
+        ));
+        state.panel.ring_size = 300;
+        state.panel.rotate_mib = 0;
+        assert!(matches!(
+            state.validate(),
+            Err(StateError::ZeroPanelValue("rotate_mib"))
+        ));
+    }
+
+    #[test]
+    fn panel_roundtrip_keeps_custom_values() {
+        let mut state = sample_state();
+        state.panel.port = 9999;
+        state.panel.ring_size = 50;
+        state.panel.access_log.path = PathBuf::from("/tmp/a.log");
+        state.panel.fallback_status_path = PathBuf::from("/tmp/fb.json");
+        let json = serde_json::to_string(&state).unwrap();
+        let back: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state);
     }
 }

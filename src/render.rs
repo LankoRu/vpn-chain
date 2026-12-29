@@ -160,8 +160,18 @@ pub fn render_value(state: &State, lists: &Lists) -> Result<Value, RenderError> 
         "balancers": balancers,
     });
 
+    // Access-лог включается состоянием (M9): одна строка на соединение с
+    // inbound/outbound-тегами — источник бегущего списка панели. Уровень
+    // журнала ошибок от наличия access-лога не зависит и остаётся warning:
+    // информационные строки диспатча не должны забивать journal на входе.
+    // См. design D1.
+    let mut log = json!({ "loglevel": "warning" });
+    if state.panel.access_log.enabled {
+        log["access"] = json!(state.panel.access_log.path.display().to_string());
+    }
+
     let mut config = json!({
-        "log": {"loglevel": "warning"},
+        "log": log,
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": routing,
@@ -555,7 +565,9 @@ impl Lists {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AwgInbound, AwgPath, Entrance, Exit, Pin, Probes, RealityInbound, User};
+    use crate::state::{
+        AwgInbound, AwgPath, Entrance, Exit, Panel, Pin, Probes, RealityInbound, User,
+    };
 
     fn sample_state() -> State {
         State {
@@ -657,6 +669,7 @@ mod tests {
                 timeout: "10s".to_string(),
             },
             default_route: DefaultRoute::Balancer,
+            panel: Panel::default(),
         }
     }
 
@@ -950,6 +963,36 @@ mod tests {
             error,
             RenderError::SocksPortConflict(port) if port == TPROXY_PORT
         ));
+    }
+
+    #[test]
+    fn access_log_on_by_default_with_warning_level() {
+        let config = rendered();
+        assert_eq!(config["log"]["loglevel"], "warning");
+        assert_eq!(
+            config["log"]["access"],
+            crate::state::DEFAULT_ACCESS_LOG_PATH
+        );
+        // ротация делается через API логгера — сервис обязан быть в api.services
+        assert!(has_str(&config["api"]["services"], "LoggerService"));
+    }
+
+    #[test]
+    fn access_log_path_comes_from_state() {
+        let mut state = sample_state();
+        state.panel.access_log.path = std::path::PathBuf::from("/tmp/vpn-chain-a.log");
+        let config = render_value(&state, &sample_lists()).unwrap();
+        assert_eq!(config["log"]["access"], "/tmp/vpn-chain-a.log");
+        assert_eq!(config["log"]["loglevel"], "warning");
+    }
+
+    #[test]
+    fn access_log_disabled_emits_no_access_key() {
+        let mut state = sample_state();
+        state.panel.access_log.enabled = false;
+        let config = render_value(&state, &sample_lists()).unwrap();
+        assert!(config["log"]["access"].is_null());
+        assert_eq!(config["log"]["loglevel"], "warning");
     }
 
     #[test]

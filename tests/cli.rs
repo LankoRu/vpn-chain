@@ -121,7 +121,19 @@ fn init_state(dir: &TempDir) -> PathBuf {
         &restarts,
     )
     .expect("команда init");
+    // Access-лог по умолчанию пишется в /var/log/vpn-chain — в тестах (CI без
+    // root) перенаправляем его в каталог теста: apply обязан создать каталог,
+    // а не падать на чужих путях.
+    redirect_access_log(&state, &dir.join("access.log"));
     state
+}
+
+/// Менядет путь access-лога в state.json на переданный.
+fn redirect_access_log(state: &Path, path: &Path) {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state).unwrap()).unwrap();
+    value["panel"]["access_log"]["path"] = path.display().to_string().into();
+    fs::write(state, serde_json::to_string_pretty(&value).unwrap()).unwrap();
 }
 
 #[test]

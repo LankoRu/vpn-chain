@@ -1,0 +1,10 @@
+2026/12/29 14:12:58.187781 from tcp:127.0.0.1:52005 accepted tcp:example.org:80 [in-socks -> direct]
+2026/12/29 14:12:58.371285 from tcp:127.0.0.1:52007 accepted tcp:blocked.test:80 [in-socks -> block]
+2026/12/29 14:12:58.384457 from 127.0.0.1:52008 accepted tcp:127.0.0.1:18080 [in-doco -> direct]
+2026/12/29 14:13:52.358111 from tcp:127.0.0.1:52048 rejected  proxy/socks: invalid username or password
+2026/12/29 14:13:52.367664 from tcp:127.0.0.1:52049 rejected  proxy/socks: invalid username or password
+2026/12/29 14:13:52.414816 from tcp:127.0.0.1:52050 accepted tcp:example.org:80 [in-socks -> direct]
+2026/12/29 14:13:52.891712 from tcp:127.0.0.1:52054 accepted tcp:blocked.test:80 [in-socks -> block]
+2026/12/29 14:13:52.931313 from tcp:127.0.0.1:52056 rejected  proxy/socks: no matching auth method
+2026/12/29 14:13:52.957797 from 127.0.0.1:52057 accepted tcp:127.0.0.1:18080 [in-doco -> direct]
+2026/12/29 14:13:54.054238 from 127.0.0.1:52064 accepted tcp:127.0.0.1:10085 [api -> api]

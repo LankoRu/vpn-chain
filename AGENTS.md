@@ -89,25 +89,34 @@ VPS**: RU-сайты напрямую, заблокированные — чер
   в `~/.agents/skills/` (подхватываются при старте сессии).
 - `AGENTS.md`, `README.md`, `.gitignore`; git-ветка `main`.
 - `servers/` — инвентарь и отчёты провижининга с секретами, **gitignored**.
+- `Cargo.toml` + `src/` (M1–M7, M6.5): state, парсеры vless:// и AWG-conf,
+  рендер xray.json, списки, AWG apply/release, fallback, recover, provision,
+  apply, CLI.
+- `src/panel/` (M9) — управляющая панель входа: `accesslog.rs` (парсер/тейлер
+  access-лога), `status.rs` (снимок: state + снимок перебора + `xray api`),
+  `server.rs` (routes + force), `html.rs` (htmx-фрагменты), `mod.rs` (serve,
+  планировщик обновления). Статика — `assets/htmx.min.js`, `assets/panel.css`
+  (`include_str!`).
+- `config/*.tpl` — systemd-юниты (awg@, fallback, lists timer, recover, panel),
+  `nginx-panel-location.conf.tpl` (фрагмент доступа к панели).
+- `.github/workflows/ci.yml` — fmt/clippy/test + musl-бинари + auto-release.
+- `tests/` — интеграционные тесты и фикстуры (в т.ч. `access.log`,
+  `access-synthetic.log` — реальные строки xray v26.11.9).
 
 План (создаётся через OpenSpec apply):
-- `Cargo.toml` + `src/` — единый бинарь `vpn-chain` (Rust): state, парсеры
-  vless:// и AWG-conf, рендер xray.json, списки, AWG apply/release, CLI,
-  recover-демон, provision (подкоманды).
 - `install.sh` — установщик RU VPS (curl|bash, флаги, идемпотентный): качает
-  prebuilt `vpn-chain` из Releases + xray/amneziawg-бинари, ставит юниты.
-- `config/*.tpl` — systemd-юниты (xray, awg@, lists timer, recover), nginx-заглушка.
-- `.github/workflows/ci.yml` — fmt/clippy/test + static musl-бинари (amd64/arm64)
-  + auto-release (паттерн vps-admin: push main → тег v0.1.x → Release + sha256).
-- `tests/` — интеграционные тесты + фикстуры; `xray run -test` на рендерах.
+  prebuilt `vpn-chain` из Releases + xray/amneziawg-бинари, ставит юниты (M4).
 
 ## Конвенции кода
 
 - **Rust** (edition 2021), один статический бинарь `vpn-chain` (musl):
   clap (CLI), serde/serde_json (state/xray/API), ureq+rustls (HTTP),
-  x25519-dalek+base64 (Reality-ключи), ipnet (CIDR), anyhow/thiserror.
+  x25519-dalek+base64 (Reality-ключи), ipnet (CIDR), anyhow/thiserror,
+  tiny_http (HTTP-сервер панели, thread-per-connection).
   SSH — системный `ssh` через std::process::Command (без SSH-крейтов).
-  Без tokio: потоки std для проб/демона. `cargo fmt` + `clippy -D warnings`.
+  Без tokio: потоки std для проб/демона/панели. `cargo fmt` + `clippy -D warnings`.
+- Панель: никаких активных проб и внешнего доступа (см. `docs/panel.md`);
+  все внешние строки (лог, ответы API) экранируются при выводе.
 - Серверные компоненты — бинари: `vpn-chain` и `amneziawg-go` из Releases
   (CI собирает оба, pinned-теги; fallback — сборка amneziawg-go на сервере),
   Xray pinned v26.11.9, amneziawg-tools (prebuilt/сборка). Компиляторы на
@@ -135,11 +144,26 @@ VPS**: RU-сайты напрямую, заблокированные — чер
    (например, перегенерации) — ре-ассерт, `nginx -t` перед reload.
 7. Заморозка/TSPU: >3 рукопожатий к одному SNI за секунды → блок ~2 мин;
    ротации только с backoff, никогда не ротировать живой выход.
+8. `xray api`: флаги (`--server`, `-t`, `-json`) идут **до** позиционных
+   аргументов — иначе Go-парсер их игнорит и dial уходит на 127.0.0.1:8080.
+   Команды observatory в v26.11.9 нет: burstObservatory из CLI не читается,
+   статус проб — только из снимка `vpn-chain fallback`.
+9. Access-лог xray: одна строка на соединение, дата в формате Go
+   (`2026/12/29 14:12:58.187781`, слэши), время локальное без зоны; поле
+   источника бывает и `1.2.3.4:51234`, и `tcp:1.2.3.4:51234`; detour — `->`,
+   `>>`, `==>` или тег без inbound; `xray api …` тоже пишет строку `[api -> api]`.
+   `log.access` не зависит от `loglevel`; файл создаётся 0600; без каталога
+   логов xray НЕ стартует; `xray api restartlogger` пересоздаёт файл без
+   рестарта процесса (ротация).
 
-## Текущее состояние (2026-11-28)
+## Текущее состояние (2026-12-29)
 
 - Инфраструктура OpenSpec готова (init, скиллы, doctor ok); git `main`,
-  origin настроен; локальный тулчейн rustc/cargo 1.100.1.
-- Исследование и согласование завершены; **реализация не начата**.
-- Первый шаг по команде: `/openspec-propose` — оформить решение v2 из памяти
-  в change (proposal/specs/design/tasks), затем apply по вехам todo.
+  origin настроен; локальный тулчейн rustc/cargo 1.100.1, xray v26.11.9 в
+  `.tmp/xray/xray` (для `xray run -test` и живых проверок форматов).
+- Реализованы вехи M1–M3, M5–M7 (часть), M6.5, CI (архивированы в specs/);
+  активные changes: m4-installer, m5-users-stats, m8-finalize, m9-panel-ui.
+- M9 (панель) реализована локально: `vpn-chain panel serve|snapshot`,
+  `exit force`, снимок состояния в fallback, приёмка на живом xray locally
+  (форматы, ротация, force). На русский VPS — не развёрнуто: нужно
+  применение конфига и nginx-фрагмент, только по явной команде.

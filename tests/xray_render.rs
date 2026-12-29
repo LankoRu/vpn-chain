@@ -11,8 +11,8 @@ use std::process::Command;
 
 use vpn_chain::render::{render, Lists};
 use vpn_chain::state::{
-    AwgInbound, AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Pin, Probes, RealityInbound,
-    RealityPath, State, User, XhttpPath,
+    AccessLog, AwgInbound, AwgPath, DefaultRoute, Entrance, Exit, ForceMode, Panel, Pin, Probes,
+    RealityInbound, RealityPath, State, User, XhttpPath,
 };
 
 fn reality_path(host: &str) -> RealityPath {
@@ -94,6 +94,17 @@ fn base_state() -> State {
             timeout: "10s".to_string(),
         },
         default_route: DefaultRoute::Balancer,
+        panel: Panel {
+            // Матрица проверяет роутинг/балансировку; access-лог с путём по
+            // умолчанию (/var/log/vpn-chain) открылся бы только под root —
+            // xray run -test открывает файл лога. Включённый вариант покрыт
+            // отдельным тестом access_log_config_passes_xray_test.
+            access_log: AccessLog {
+                enabled: false,
+                ..AccessLog::default()
+            },
+            ..Panel::default()
+        },
     }
 }
 
@@ -269,6 +280,72 @@ fn render_matrix_is_deterministic_and_valid() {
         } else {
             eprintln!("  [{index}] {label}: рендер детерминирован (xray -test пропущен)");
         }
+    }
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+}
+
+/// Рендер с access-логом (M9) проходит `xray run -test`; ротация опирается на
+/// LoggerService, поэтому проверяем его наличие в том же тесте.
+#[test]
+fn access_log_config_passes_xray_test() {
+    let mut state = base_state();
+    state.exits = vec![full_exit("se", 0x100), full_exit("nl", 0x101)];
+    state.pins = vec![Pin {
+        domain: "pinned.example.org".to_string(),
+        exit: "se".to_string(),
+    }];
+
+    let temp_dir = std::env::temp_dir().join(format!("vpn-chain-access-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let log_path = temp_dir.join("access.log");
+    state.panel.access_log.enabled = true;
+    state.panel.access_log.path = log_path.clone();
+    let body = render(&state, &lists()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["log"]["access"], log_path.display().to_string());
+    assert_eq!(value["log"]["loglevel"], "warning");
+    assert!(value["api"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "LoggerService"));
+
+    let config_path = temp_dir.join("xray.json");
+    std::fs::write(&config_path, &body).unwrap();
+    if let Some(bin) = xray_binary() {
+        let output = Command::new(bin)
+            .args(["run", "-test", "-c"])
+            .arg(&config_path)
+            .output()
+            .expect("не удалось запустить xray");
+        assert!(
+            output.status.success(),
+            "xray run -test с access-логом не прошёл:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        eprintln!("xray не найден: проверка `xray run -test` пропущена");
+    }
+
+    // выключенный вариант тоже валиден
+    state.panel.access_log.enabled = false;
+    let disabled = render(&state, &lists()).unwrap();
+    let disabled_value: serde_json::Value = serde_json::from_str(&disabled).unwrap();
+    assert!(disabled_value["log"].get("access").is_none());
+    if let Some(bin) = xray_binary() {
+        let config_disabled = temp_dir.join("xray-noaccess.json");
+        std::fs::write(&config_disabled, &disabled).unwrap();
+        let output = Command::new(bin)
+            .args(["run", "-test", "-c"])
+            .arg(&config_disabled)
+            .output()
+            .expect("не удалось запустить xray");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     std::fs::remove_dir_all(&temp_dir).unwrap();
 }

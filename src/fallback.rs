@@ -12,15 +12,17 @@
 //! Проба пути — GET через тестовый SOCKS-инбаунд этого пути с дочитыванием
 //! 64 КБ (ловит заморозку данных после ~16 КБ, грабля 1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::awg_apply::CommandRunner;
 use crate::render::{probe_plan, ProbePath};
-use crate::state::{ForceMode, PathKind, State};
+use crate::state::{force_kind, ForceMode, PathKind, State};
 
 pub const DEFAULT_DEAD_AFTER: u32 = 3;
 pub const DEFAULT_ALIVE_AFTER: u32 = 2;
@@ -37,10 +39,32 @@ pub struct Event {
     pub reason: &'static str,
 }
 
+/// Результат одной пробы пути: живость, длительность и причина отказа.
+/// Длительность и ошибка нужны панели, чтобы отличать «медленно» от «лежит».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    pub alive: bool,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
 /// Проба одного пути: true — путь жив (получено ~64 КБ данных).
 pub trait PathProbe {
     fn alive(&self, socks_port: u16) -> bool;
+
+    /// Полный результат пробы. Дефолт — только живость: достаточно мок-проб
+    /// в тестах контроллера, где длительность не важна.
+    fn outcome(&self, socks_port: u16) -> ProbeOutcome {
+        ProbeOutcome {
+            alive: self.alive(socks_port),
+            elapsed_ms: 0,
+            error: None,
+        }
+    }
 }
+
+/// Сколько записей переключений держать в снимке состояния.
+pub const EVENT_RING: usize = 20;
 
 /// Установка/снятие override'а балансировщика.
 pub trait BalancerOverride {
@@ -96,9 +120,26 @@ pub struct SocksHttpGetProbe {
 
 impl PathProbe for SocksHttpGetProbe {
     fn alive(&self, socks_port: u16) -> bool {
-        match self.try_probe(socks_port) {
-            Ok(bytes) => bytes >= self.min_body_bytes,
-            Err(_) => false,
+        self.outcome(socks_port).alive
+    }
+
+    fn outcome(&self, socks_port: u16) -> ProbeOutcome {
+        let start = Instant::now();
+        let (alive, error) = match self.try_probe(socks_port) {
+            Ok(bytes) if bytes >= self.min_body_bytes => (true, None),
+            Ok(bytes) => (
+                false,
+                Some(format!(
+                    "получено {bytes} байт, нужно не менее {}",
+                    self.min_body_bytes
+                )),
+            ),
+            Err(e) => (false, Some(e.to_string())),
+        };
+        ProbeOutcome {
+            alive,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            error,
         }
     }
 }
@@ -199,6 +240,12 @@ struct PathRt {
     alive: bool,
     fail_streak: u32,
     ok_streak: u32,
+    /// Момент последней пробы (wall-clock — уходит в снимок состояния).
+    last_probe_at: Option<SystemTime>,
+    /// Длительность последней пробы, мс.
+    last_probe_ms: Option<u64>,
+    /// Причина отказа последней пробы (None — проба успешна).
+    last_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -206,10 +253,23 @@ struct BalancerRt {
     queue: Vec<PathRt>,
     current: Option<String>,
     last_switch: Option<Instant>,
+    /// Режим force выхода: перечитывается из состояния (`sync_state`).
+    force: ForceMode,
 }
 
 impl BalancerRt {
+    /// Целевой тег. `force` прикрепляет выход к своему пути жёстко — даже если
+    /// путь мёртв (иначе без перерендера конфига xray увёл бы трафик на
+    /// живой не-forced путь из старого селектора). Иначе — первый живой по
+    /// очереди.
     fn target(&self) -> Option<&str> {
+        if self.force != ForceMode::Auto {
+            if let Some(kind) = force_kind(self.force) {
+                if let Some(p) = self.queue.iter().find(|p| p.path.kind == kind) {
+                    return Some(p.path.tag.as_str());
+                }
+            }
+        }
         self.queue
             .iter()
             .find(|p| p.alive && p.allowed)
@@ -242,6 +302,8 @@ pub struct FallbackController {
     global: BalancerRt,
     config: FallbackConfig,
     ticks: u64,
+    /// Кольцо последних переключений с wall-clock отметкой (для снимка).
+    events: VecDeque<EventRecord>,
 }
 
 /// Параметры порогов контроллера.
@@ -277,6 +339,9 @@ impl FallbackController {
                     alive: true,
                     fail_streak: 0,
                     ok_streak: 0,
+                    last_probe_at: None,
+                    last_probe_ms: None,
+                    last_error: None,
                     path: path.clone(),
                 })
                 .collect();
@@ -286,6 +351,7 @@ impl FallbackController {
                     queue,
                     current: None,
                     last_switch: None,
+                    force: exit.force,
                 },
             );
             order.push(balancer);
@@ -302,11 +368,17 @@ impl FallbackController {
                     alive: true,
                     fail_streak: 0,
                     ok_streak: 0,
+                    last_probe_at: None,
+                    last_probe_ms: None,
+                    last_error: None,
                     path: path.clone(),
                 })
                 .collect(),
             current: None,
             last_switch: None,
+            // Для глобального балансировщика force не единичного выхода, а
+            // фильтр по каждому выходу (уже учтён в `allowed`).
+            force: ForceMode::Auto,
         };
         Ok(Self {
             order,
@@ -314,6 +386,7 @@ impl FallbackController {
             global,
             config,
             ticks: 0,
+            events: VecDeque::new(),
         })
     }
 
@@ -330,18 +403,23 @@ impl FallbackController {
     ) -> Vec<Event> {
         self.ticks += 1;
         let mut events = Vec::new();
-        let mut results: BTreeMap<u16, bool> = BTreeMap::new();
+        let wall = SystemTime::now();
+        let mut results: BTreeMap<u16, ProbeOutcome> = BTreeMap::new();
         for balancer in self.order.clone() {
             let rt = &self.balancers[&balancer];
             for p in &rt.queue {
                 results
                     .entry(p.path.socks_port)
-                    .or_insert_with_key(|port| probe.alive(*port));
+                    .or_insert_with_key(|port| probe.outcome(*port));
             }
         }
         let update = |queue: &mut Vec<PathRt>, config: &FallbackConfig| {
             for p in queue {
-                let alive = results[&p.path.socks_port];
+                let outcome = &results[&p.path.socks_port];
+                p.last_probe_at = Some(wall);
+                p.last_probe_ms = Some(outcome.elapsed_ms);
+                p.last_error = outcome.error.clone();
+                let alive = outcome.alive;
                 if alive {
                     p.fail_streak = 0;
                     p.ok_streak += 1;
@@ -381,6 +459,18 @@ impl FallbackController {
             api,
             &mut events,
         );
+        for event in &events {
+            self.events.push_back(EventRecord {
+                at_ms: epoch_ms(wall),
+                balancer: event.balancer.clone(),
+                from: event.from.clone(),
+                to: event.to.clone(),
+                reason: event.reason.to_string(),
+            });
+        }
+        while self.events.len() > EVENT_RING {
+            self.events.pop_front();
+        }
         events
     }
 
@@ -467,6 +557,110 @@ impl FallbackController {
         out
     }
 
+    /// Снимок состояния для панели (читатели — `vpn-chain panel`). Проб не
+    /// выполняет: только то, что контроллер уже узнал на прошлых тиках.
+    pub fn snapshot(&self, now: SystemTime) -> Snapshot {
+        let paths = |rt: &BalancerRt| {
+            rt.queue
+                .iter()
+                .map(|p| PathSnapshot {
+                    exit: p.path.exit.clone(),
+                    kind: p.path.kind,
+                    tag: p.path.tag.clone(),
+                    socks_port: p.path.socks_port,
+                    allowed: p.allowed,
+                    alive: p.alive,
+                    ok_streak: p.ok_streak,
+                    fail_streak: p.fail_streak,
+                    last_probe_ms: p.last_probe_ms,
+                    last_error: p.last_error.clone(),
+                    last_probe_at_ms: p.last_probe_at.map(epoch_ms),
+                })
+                .collect()
+        };
+        let exits = self
+            .order
+            .iter()
+            .filter_map(|balancer| {
+                self.balancers.get(balancer).map(|rt| ExitSnapshot {
+                    balancer: balancer.clone(),
+                    exit: Some(
+                        balancer
+                            .strip_prefix("bal-")
+                            .unwrap_or(balancer)
+                            .to_string(),
+                    ),
+                    force: rt.force,
+                    selection: rt.current.clone(),
+                    desired: rt.target().map(str::to_string),
+                    paths: paths(rt),
+                })
+            })
+            .collect();
+        Snapshot {
+            version: SNAPSHOT_VERSION,
+            ts_ms: epoch_ms(now),
+            ticks: self.ticks,
+            exits,
+            global: ExitSnapshot {
+                balancer: crate::render::GLOBAL_BALANCER_TAG.to_string(),
+                exit: None,
+                force: self.global.force,
+                selection: self.global.current.clone(),
+                desired: self.global.target().map(str::to_string),
+                paths: paths(&self.global),
+            },
+            events: self.events.iter().cloned().collect(),
+        }
+    }
+
+    /// Перечитать режимы force из состояния: панель или CLI могли сменить его
+    /// без перерендера xray-конфига. Схема путей (порты проб) меняться не
+    /// должна — при её изменении нужна перезагрузка контроллера.
+    pub fn sync_state(&mut self, state: &State) -> Result<(), String> {
+        let plan = probe_plan(state).map_err(|e| e.to_string())?;
+        let by_port: BTreeMap<u16, &ProbePath> = plan.iter().map(|p| (p.socks_port, p)).collect();
+        let order = self.order.clone();
+        for balancer in &order {
+            let Some(exit) = state
+                .exits
+                .iter()
+                .find(|e| exit_balancer_tag(&e.name) == *balancer)
+            else {
+                return Err(format!("выход {balancer} исчез из состояния"));
+            };
+            let Some(rt) = self.balancers.get_mut(balancer) else {
+                continue;
+            };
+            rt.force = exit.force;
+            for p in &mut rt.queue {
+                let src = by_port
+                    .get(&p.path.socks_port)
+                    .ok_or_else(|| format!("порт {} пропал из схемы проб", p.path.socks_port))?;
+                if src.tag != p.path.tag {
+                    return Err(format!(
+                        "тег пути на порту {} изменился: {} -> {}",
+                        p.path.socks_port, p.path.tag, src.tag
+                    ));
+                }
+                p.allowed = force_allows(exit.force, src.kind);
+            }
+        }
+        for p in &mut self.global.queue {
+            let src = by_port
+                .get(&p.path.socks_port)
+                .ok_or_else(|| format!("порт {} пропал из схемы проб", p.path.socks_port))?;
+            let force = state
+                .exits
+                .iter()
+                .find(|e| e.name == src.exit)
+                .ok_or_else(|| format!("выход {} пропал из состояния", src.exit))?
+                .force;
+            p.allowed = force_allows(force, src.kind);
+        }
+        Ok(())
+    }
+
     /// Тест-хук: подставить время последнего переключения конкретного balancer'а.
     #[cfg(test)]
     fn set_last_switch(&mut self, balancer: &str, at: Instant) {
@@ -490,6 +684,133 @@ fn force_allows(force: ForceMode, kind: PathKind) -> bool {
 
 fn exit_balancer_tag(name: &str) -> String {
     format!("bal-{name}")
+}
+
+/// Миллисекунды с эпохи Unix (0 на инвертированных часах — хуже не бывает).
+fn epoch_ms(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// Версия формата снимка состояния контроллера.
+pub const SNAPSHOT_VERSION: u8 = 1;
+
+/// Запись о переключении в снимке.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub at_ms: u64,
+    pub balancer: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub reason: String,
+}
+
+/// Состояние одного пути выхода.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSnapshot {
+    pub exit: String,
+    pub kind: PathKind,
+    pub tag: String,
+    pub socks_port: u16,
+    /// Путь разрешён force (иначе он не кандидат, но пробуется).
+    pub allowed: bool,
+    pub alive: bool,
+    pub ok_streak: u32,
+    pub fail_streak: u32,
+    pub last_probe_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub last_probe_at_ms: Option<u64>,
+}
+
+/// Состояние одного балансировщика (выхода или глобального).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitSnapshot {
+    pub balancer: String,
+    /// Имя выхода; None для глобального `bal-auto`.
+    pub exit: Option<String>,
+    pub force: ForceMode,
+    /// Фактически выставленный override (намерение контроллера).
+    pub selection: Option<String>,
+    /// Куда контроллер должен закрепить по очереди/force сейчас.
+    pub desired: Option<String>,
+    pub paths: Vec<PathSnapshot>,
+}
+
+/// Снимок состояния контроллера перебора (см. design D3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: u8,
+    /// Отметка записи, мс с эпохи — по ней читатель считает устаревание.
+    pub ts_ms: u64,
+    pub ticks: u64,
+    pub exits: Vec<ExitSnapshot>,
+    pub global: ExitSnapshot,
+    pub events: Vec<EventRecord>,
+}
+
+/// Атомарно записать снимок состояния: temp + rename, файл 0600, каталог 0700.
+pub fn write_snapshot(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
+    let body =
+        serde_json::to_vec_pretty(snapshot).map_err(|e| format!("сериализация снимка: {e}"))?;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() && !dir.exists() {
+            // Права 0700 ставим только созданному каталогу: чужой каталог
+            // (например /tmp) трогать нельзя.
+            std::fs::create_dir_all(dir).map_err(|e| format!("каталог {}: {e}", dir.display()))?;
+            set_mode(dir, 0o700)?;
+        }
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("нет имени у файла {}", path.display()))?;
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let mut file =
+        std::fs::File::create(&tmp).map_err(|e| format!("запись {}: {e}", tmp.display()))?;
+    file.write_all(&body)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("запись {}: {e}", tmp.display()))?;
+    set_mode(&tmp, 0o600)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("перенос {}: {e}", path.display())
+    })?;
+    Ok(())
+}
+
+/// Прочитать снимок состояния контроллера (парная операция к `write_snapshot`).
+pub fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
+    let body =
+        std::fs::read_to_string(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
+    let snapshot: Snapshot =
+        serde_json::from_str(&body).map_err(|e| format!("разбор {}: {e}", path.display()))?;
+    if snapshot.version != SNAPSHOT_VERSION {
+        return Err(format!(
+            "версия снимка {} не совпадает с {}",
+            snapshot.version, SNAPSHOT_VERSION
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Права файла/каталога (unix; на прочих платформах — no-op).
+fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("права {}: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
 }
 
 /// Разбор интервала вида `30s`/`5m`/`60` (секунды по умолчанию).
@@ -516,7 +837,8 @@ mod tests {
 
     fn state() -> State {
         use crate::state::{
-            DefaultRoute, Entrance, Exit, ForceMode, Probes, RealityInbound, RealityPath, XhttpPath,
+            DefaultRoute, Entrance, Exit, ForceMode, Panel, Probes, RealityInbound, RealityPath,
+            XhttpPath,
         };
         State {
             entrance: Entrance {
@@ -568,6 +890,7 @@ mod tests {
                 timeout: "10s".to_string(),
             },
             default_route: DefaultRoute::Balancer,
+            panel: Panel::default(),
         }
     }
 
@@ -694,8 +1017,8 @@ mod tests {
         let mut api = MockApi::default();
         c.tick(&probe, &mut api);
         assert!(api.calls.contains(&"set bal-se se-xhttp".to_string()));
-        // убиваем xhttp — единственный разрешённый: снимает override (fallback конфига),
-        // на reality не уходит.
+        // убиваем xhttp — единственный разрешённый: override остаётся на нём
+        // (force сильнее очереди и без перерендера конфига), на reality не уходит.
         let port = c.balancers["bal-se"]
             .queue
             .iter()
@@ -707,7 +1030,7 @@ mod tests {
         for _ in 0..3 {
             c.tick(&probe, &mut api);
         }
-        assert!(api.calls.contains(&"remove bal-se".to_string()));
+        assert_eq!(c.selections()["bal-se"].as_deref(), Some("se-xhttp"));
         assert!(!api
             .calls
             .iter()
@@ -809,5 +1132,190 @@ mod tests {
         assert_eq!(parse_probe_interval(" 5m "), Some(Duration::from_secs(300)));
         assert_eq!(parse_probe_interval("45"), Some(Duration::from_secs(45)));
         assert_eq!(parse_probe_interval("bogus"), None);
+    }
+
+    /// Мок-пробы с длительностью и причиной отказа (для снимка состояния).
+    #[derive(Default)]
+    struct TimedProbe {
+        dead: Rc<RefCell<Vec<u16>>>,
+    }
+
+    impl PathProbe for TimedProbe {
+        fn alive(&self, socks_port: u16) -> bool {
+            !self.dead.borrow().contains(&socks_port)
+        }
+
+        fn outcome(&self, socks_port: u16) -> ProbeOutcome {
+            let alive = self.alive(socks_port);
+            ProbeOutcome {
+                alive,
+                elapsed_ms: if alive { 42 } else { 7000 },
+                error: if alive {
+                    None
+                } else {
+                    Some("connection refused".to_string())
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_reports_streaks_timing_and_selection() {
+        let mut c = controller();
+        let probe = TimedProbe::default();
+        let mut api = MockApi::default();
+        c.tick(&probe, &mut api);
+        probe.dead.borrow_mut().push(10800);
+        for _ in 0..DEFAULT_DEAD_AFTER {
+            c.tick(&probe, &mut api);
+        }
+        let snap = c.snapshot(SystemTime::now());
+        assert_eq!(snap.version, SNAPSHOT_VERSION);
+        assert!(snap.ticks >= 4);
+        let se = snap.exits.iter().find(|e| e.balancer == "bal-se").unwrap();
+        assert_eq!(se.exit.as_deref(), Some("se"));
+        assert_eq!(se.selection.as_deref(), Some("se-xhttp"));
+        assert_eq!(se.force, ForceMode::Auto);
+        let reality = se
+            .paths
+            .iter()
+            .find(|p| p.kind == PathKind::Reality)
+            .unwrap();
+        assert!(!reality.alive);
+        assert_eq!(reality.fail_streak, DEFAULT_DEAD_AFTER);
+        assert_eq!(reality.last_probe_ms, Some(7000));
+        assert_eq!(reality.last_error.as_deref(), Some("connection refused"));
+        assert!(reality.last_probe_at_ms.is_some());
+        let xhttp = se.paths.iter().find(|p| p.kind == PathKind::Xhttp).unwrap();
+        assert!(xhttp.alive);
+        assert_eq!(xhttp.ok_streak, 4);
+        assert_eq!(xhttp.last_probe_ms, Some(42));
+        assert_eq!(xhttp.socks_port, 10801);
+        // событие переключения в кольце с причиной и отметкой
+        let dead_event = snap
+            .events
+            .iter()
+            .find(|e| e.balancer == "bal-se" && e.reason == "path-dead")
+            .expect("событие path-dead в кольце");
+        assert_eq!(dead_event.from.as_deref(), Some("se-reality"));
+        assert_eq!(dead_event.to.as_deref(), Some("se-xhttp"));
+        assert!(dead_event.at_ms > 0);
+        assert!(snap.global.paths.iter().any(|p| p.tag == "se-reality"));
+    }
+
+    #[test]
+    fn event_ring_is_bounded() {
+        // Пороги 1/1 и нулевой backoff: переключения происходят каждый тик.
+        let config = FallbackConfig {
+            dead_after: 1,
+            alive_after: 1,
+            switch_backoff: Duration::ZERO,
+        };
+        let mut c = FallbackController::new(&state(), config).unwrap();
+        let probe = MockProbe::default();
+        let mut api = MockApi::default();
+        for i in 0..40u16 {
+            if i % 2 == 0 {
+                probe.kill(10800);
+            } else {
+                probe.revive(10800);
+            }
+            c.tick(&probe, &mut api);
+        }
+        let snap = c.snapshot(SystemTime::now());
+        assert_eq!(snap.events.len(), EVENT_RING);
+        // кольцо держит самые свежие: у последних записей отметки не убывают
+        assert!(snap.events.windows(2).all(|w| w[0].at_ms <= w[1].at_ms));
+    }
+
+    #[test]
+    fn write_snapshot_is_atomic_with_private_modes() {
+        let dir = std::env::temp_dir().join(format!("vpn-chain-snap-{}", std::process::id()));
+        let path = dir.join("fallback-status.json");
+        let mut c = controller();
+        let probe = MockProbe::default();
+        let mut api = MockApi::default();
+        c.tick(&probe, &mut api);
+        write_snapshot(&path, &c.snapshot(SystemTime::now())).unwrap();
+        // читается обратно тем же типом
+        let body = std::fs::read_to_string(&path).unwrap();
+        let parsed: Snapshot = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.exits[0].balancer, "bal-se");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        // temp-файлов не осталось
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert_eq!(leftovers, Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn force_from_state_pins_path_without_re_render() {
+        let mut c = controller();
+        let probe = MockProbe::default();
+        let mut api = MockApi::default();
+        c.tick(&probe, &mut api);
+        assert_eq!(c.selections()["bal-se"].as_deref(), Some("se-reality"));
+
+        // force = xhttp без перерендера: контроллер обязан закрепить выход на xhttp
+        let mut st = state();
+        st.exits[0].force = ForceMode::Xhttp;
+        c.sync_state(&st).unwrap();
+        api.calls.clear();
+        c.tick(&probe, &mut api);
+        assert!(api.calls.contains(&"set bal-se se-xhttp".to_string()));
+        assert_eq!(c.selections()["bal-se"].as_deref(), Some("se-xhttp"));
+
+        // forced-путь умер — на reality выход не уходит (иначе force ничего не значит)
+        probe.kill(10801);
+        for _ in 0..DEFAULT_DEAD_AFTER {
+            c.tick(&probe, &mut api);
+        }
+        assert_eq!(c.selections()["bal-se"].as_deref(), Some("se-xhttp"));
+        assert!(c
+            .snapshot(SystemTime::now())
+            .exits
+            .iter()
+            .find(|e| e.balancer == "bal-se")
+            .unwrap()
+            .paths
+            .iter()
+            .any(|p| p.kind == PathKind::Xhttp && !p.alive));
+
+        // снятие force возвращает управление очереди: живой reality снова кандидат
+        st.exits[0].force = ForceMode::Auto;
+        c.sync_state(&st).unwrap();
+        api.calls.clear();
+        c.tick(&probe, &mut api);
+        assert!(api.calls.contains(&"set bal-se se-reality".to_string()));
+        assert_eq!(c.selections()["bal-se"].as_deref(), Some("se-reality"));
+    }
+
+    #[test]
+    fn sync_state_rejects_changed_probe_scheme() {
+        let mut c = controller();
+        let mut st = state();
+        // путь исчез — схема проб изменилась, нужен перезапуск контроллера
+        st.exits[0].xhttp = None;
+        assert!(c.sync_state(&st).is_err());
+        // исчез весь выход
+        let mut st2 = state();
+        st2.exits.clear();
+        assert!(c.sync_state(&st2).is_err());
     }
 }

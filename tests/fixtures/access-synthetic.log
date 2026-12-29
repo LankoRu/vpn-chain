@@ -1,0 +1,7 @@
+2026/12/29 14:00:00.000000 from 203.0.113.7:52000 accepted tcp:music.yandex.ru:443 [reality-in -> se-xhttp] email: user-1-reality
+2026/12/29 14:00:01.000000 from 203.0.113.7:52001 accepted tcp:x.com:443 [reality-in >> fr-reality] email: user-2-reality
+2026/12/29 14:00:02.000000 from 203.0.113.9:40000 accepted udp:198.51.100.5:443 [awg-tproxy ==> se-awg] email: user-3-reality
+2026/12/29 14:00:03.000000 from 203.0.113.9:40001 rejected tcp:evil.example.com:443 no matching rules
+2026/12/29 14:00:04.000000 from 203.0.113.10:41000 accepted tcp:example.org:443 [se-reality]
+2026/12/29 14:00:05.000000 from 203.0.113.10:41002 accepted tcp:ru-service.example.net:443 [reality-in -> direct] email: user-1-reality
+2026/12/29 14:00:06.000000 from 203.0.113.11:41100 accepted tcp:xn--80adxhks.test:443 [reality-in -> block] email: <script>alert(1)</script>
