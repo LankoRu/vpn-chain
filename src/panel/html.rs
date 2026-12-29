@@ -31,14 +31,21 @@ pub fn escape(value: &str) -> String {
     out
 }
 
-/// Каркас страницы: три самообновляющихся блока (htmx-опрос).
-pub fn page(nonce: &str, ttl_secs: u64) -> String {
-    // Каналы и онлайн — раз в ttl; список подключений — вдвое чаще: он обязан
-    // обновляться «на лету», а его дешёвый путь не трогает xray api.
-    let interval = (ttl_secs.max(1) * 1000).to_string();
-    let fast = ((ttl_secs.max(1) * 1000) / 2).max(500).to_string();
+/// Обёртка фрагмента: сама себя опрашивает htmx-ом, пока вкладка открыта.
+/// При переключении вкладки элемент заменяется, и его опрос прекращается.
+fn pane(path: &str, interval_ms: u64, inner: &str) -> String {
     format!(
-        r#"<!doctype html>
+        "<div class=\"pane\" hx-get=\"{path}\" hx-trigger=\"every {interval_ms}ms\" hx-swap=\"innerHTML\">{inner}</div>"
+    )
+}
+
+/// Каркас страницы: вкладки («Выходы», «Подключения», «Онлайн») и одна
+/// область контента. Каждая вкладка грузит свой фрагмент, который дальше
+/// опрашивает себя сам; переключение не перезагружает страницу.
+pub fn page(nonce: &str, ttl_secs: u64) -> String {
+    let _ = ttl_secs;
+    format!(
+        r##"<!doctype html>
 <html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="panel-nonce" content="{nonce}">
@@ -50,13 +57,43 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
   <div class="brand"><span class="pulse" aria-hidden="true"></span><h1>vpn-chain</h1></div>
   <div class="top-meta">русский вход · панель наблюдения</div>
 </header>
+<nav class="tabs" role="tablist">
+  <button class="tab" role="tab" aria-selected="false" data-tab="channels" hx-get="frag/channels" hx-target="#pane" hx-swap="innerHTML">Выходы</button>
+  <button class="tab" role="tab" aria-selected="false" data-tab="conns" hx-get="frag/conns" hx-target="#pane" hx-swap="innerHTML">Подключения</button>
+  <button class="tab" role="tab" aria-selected="false" data-tab="online" hx-get="frag/online" hx-target="#pane" hx-swap="innerHTML">Онлайн</button>
+</nav>
 <main>
-<section id="channels" class="card" hx-get="frag/channels" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
-<section id="conns" class="card" hx-get="frag/conns" hx-trigger="every {fast}ms" hx-swap="innerHTML"></section>
-<section id="online" class="card" hx-get="frag/online" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
+<div id="pane" class="card"></div>
 </main>
 <noscript><p class="muted">Для автообновления нужен JS (htmx). Обновляйте страницу вручную.</p></noscript>
-</body></html>"#
+<script>
+(function () {{
+  var tabs = Array.prototype.slice.call(document.querySelectorAll(".tab"));
+  function setActive(name) {{
+    tabs.forEach(function (b) {{
+      var on = b.dataset.tab === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    }});
+  }}
+  tabs.forEach(function (b) {{
+    b.addEventListener("click", function () {{
+      setActive(b.dataset.tab);
+      history.replaceState(null, "", "#" + b.dataset.tab);
+    }});
+  }});
+  // Начальная вкладка: из хэша (#conns) либо «Выходы». Ждём DOMContentLoaded:
+  // htmx (он в <head>) вешает обработчики клика на этом же событии раньше нас,
+  // иначе первый программный клик уходит в пустоту.
+  document.addEventListener("DOMContentLoaded", function () {{
+    var start = (location.hash || "").replace(/^#/, "");
+    if (!tabs.some(function (b) {{ return b.dataset.tab === start; }})) start = "channels";
+    var btn = tabs.filter(function (b) {{ return b.dataset.tab === start; }})[0];
+    if (btn) btn.click();
+  }});
+}})();
+</script>
+</body></html>"##
     )
 }
 
@@ -81,7 +118,12 @@ pub fn channels(snapshot: &PanelStatus, rows: Option<&ExitRow>) -> String {
     if snapshot.exits.is_empty() && rows.is_none() {
         out.push_str("<p class=\"warn\">Выходы не заведены: добавьте выход через CLI.</p>");
     }
-    out
+    pane("frag/channels", ttl_ms(snapshot), &out)
+}
+
+/// Интервал опроса каналов/онлайна по TTL из состояния, мс.
+fn ttl_ms(snapshot: &PanelStatus) -> u64 {
+    snapshot.panel.status_ttl_secs.max(1).saturating_mul(1000)
 }
 
 fn status_pills(snapshot: &PanelStatus) -> String {
@@ -290,7 +332,7 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
         out.push_str(
             "<p class=\"muted\">Записей нет: соединений не было или лог только что ротирован.</p>",
         );
-        return out;
+        return pane("frag/conns", ttl_ms(snapshot) / 2, &out);
     }
     out.push_str("<div class=\"scroll\"><table class=\"conns\"><thead><tr><th>активность</th><th>источник</th><th>прото</th><th>назначение</th><th>куда</th><th>пользователь</th><th class=\"num\">×</th></tr></thead><tbody>");
     for row in rows {
@@ -323,7 +365,7 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
         ));
     }
     out.push_str("</tbody></table></div>");
-    out
+    pane("frag/conns", ttl_ms(snapshot) / 2, &out)
 }
 
 /// Куда ушёл запрос: выход+путь / напрямую / заблокирован / неизвестный тег.
@@ -446,7 +488,7 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
         }
         out.push_str("</p>");
     }
-    out
+    pane("frag/online", ttl_ms(snapshot), &out)
 }
 
 /// Метка тега аутбунда для строк состояния выхода.
@@ -732,16 +774,22 @@ mod tests {
     }
 
     #[test]
-    fn page_polls_fragments_and_loads_local_assets_only() {
+    fn page_has_tabs_and_loads_local_assets_only() {
         let html = page("nonce123", 2);
-        assert!(html.contains("hx-get=\"frag/channels\""));
-        assert!(
-            html.contains("hx-get=\"frag/conns\" hx-trigger=\"every 1000ms\""),
-            "список должен опрашиваться чаще каналов: {html}"
-        );
-        assert!(html.contains("hx-get=\"frag/conns\""));
-        assert!(html.contains("hx-trigger=\"every 2000ms\"")); // каналы
-        assert!(html.contains("hx-trigger=\"every 1000ms\"")); // подключения
+        // три вкладки, каждая тянет свой фрагмент в общую область #pane
+        for tab in ["channels", "conns", "online"] {
+            assert_eq!(
+                html.matches(&format!("data-tab=\"{tab}\"")).count(),
+                1,
+                "нет вкладки {tab}: {html}"
+            );
+            assert!(
+                html.contains(&format!("hx-get=\"frag/{tab}\"")),
+                "вкладка {tab} не тянет фрагмент: {html}"
+            );
+        }
+        assert!(html.contains("hx-target=\"#pane\""));
+        assert!(html.contains("id=\"pane\""));
         assert!(html.contains("src=\"assets/htmx.min.js\""));
         assert!(html.contains("href=\"assets/panel.css\""));
         assert!(html.contains("content=\"nonce123\""));
@@ -756,6 +804,29 @@ mod tests {
             "внешняя ссылка в разметке: {html}"
         );
         assert!(!html.contains("<script src=\"//"));
+    }
+
+    /// Фрагмент сам себя опрашивает: при переключении вкладки элемент
+    /// заменяется и старый опрос прекращается. Список — вдвое чаще каналов.
+    #[test]
+    fn fragments_poll_themselves() {
+        let status = status_for("poll", Some("se-xhttp"), true);
+        let rows = rows_from_fixture("poll");
+        let ch = channels(&status, None);
+        assert!(
+            ch.starts_with(
+                "<div class=\"pane\" hx-get=\"frag/channels\" hx-trigger=\"every 2000ms\""
+            ),
+            "каналы не опрашиваются: {ch:.200}"
+        );
+        let co = conns(&status, &rows, 0);
+        assert!(
+            co.starts_with("<div class=\"pane\" hx-get=\"frag/conns\" hx-trigger=\"every 1000ms\""),
+            "список не опрашивается чаще каналов: {co:.200}"
+        );
+        let on = online(&status, &rows);
+        assert!(on
+            .starts_with("<div class=\"pane\" hx-get=\"frag/online\" hx-trigger=\"every 2000ms\""));
     }
 
     /// Ссылки только относительные: панель живёт и на loopback-руте, и под
