@@ -7,9 +7,11 @@
 //! `awg-quick strip`).
 
 use std::fmt::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use thiserror::Error;
+use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::state::{AwgPath, State, StateError};
 
@@ -28,12 +30,193 @@ const WG_QUICK_INTERFACE_KEYS: [&str; 10] = [
 ];
 
 /// Ошибки генерации AWG-конфигов.
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum AwgConfigError {
     #[error("невалидное состояние: {0}")]
     InvalidState(#[from] StateError),
     #[error("в состоянии нет параметров AWG-входа")]
     MissingEntranceAwg,
+    #[error("пользователь `{0}` не найден в состоянии")]
+    UserNotFound(String),
+    #[error("некорректный ключ AWG: ожидался base64 ровно из 32 байт")]
+    InvalidKey,
+}
+
+/// DNS туннеля по умолчанию: RU-резолвер (тот же, что в рендере для geoip:ru),
+/// чтобы RU-сайты резолвились в RU-CDN и шли напрямую.
+pub const DEFAULT_TUNNEL_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8));
+/// AllowedIPs клиента по умолчанию: весь трафик в туннель — разделение
+/// RU/заблокированное делает роутинг на входе (private/RU/списки/пины).
+pub const DEFAULT_TUNNEL_ALLOWED_IPS: &str = "0.0.0.0/0";
+/// PersistentKeepalive по умолчанию: вход за NAT и у ISP-фильтров без него
+/// теряет пир.
+pub const DEFAULT_TUNNEL_KEEPALIVE_SECS: u16 = 25;
+
+/// Ключ x25519 из base64 (32 байта).
+fn decode_key(value: &str) -> Result<[u8; 32], AwgConfigError> {
+    let bytes = BASE64
+        .decode(value.trim())
+        .map_err(|_| AwgConfigError::InvalidKey)?;
+    let array: [u8; 32] = bytes.try_into().map_err(|_| AwgConfigError::InvalidKey)?;
+    Ok(array)
+}
+
+/// Публичный ключ x25519 из приватного (оба — base64). Чистая операция:
+/// нужен, чтобы не хранить публичный ключ входа в состоянии.
+pub fn x25519_public(private_key: &str) -> Result<String, AwgConfigError> {
+    let secret = StaticSecret::from(decode_key(private_key)?);
+    Ok(BASE64.encode(PublicKey::from(&secret).as_bytes()))
+}
+
+/// Проверить формат ключа AWG (base64 ровно 32 байта) и вернуть trimmed
+/// значение — для публичных ключей, которые приносит клиент.
+pub fn normalize_key(value: &str) -> Result<String, AwgConfigError> {
+    let trimmed = value.trim();
+    decode_key(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+/// Новая пара ключей AWG: (приватный, публичный) в base64.
+pub fn generate_awg_keypair() -> Result<(String, String), AwgConfigError> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|_| AwgConfigError::InvalidKey)?;
+    let secret = StaticSecret::from(bytes);
+    Ok((
+        BASE64.encode(bytes),
+        BASE64.encode(PublicKey::from(&secret).as_bytes()),
+    ))
+}
+
+/// Клиентский конфиг AmneziaWG для подключения к **входу** (wg-quick-формат,
+/// импортируется в приложение целиком — в отличие от `entrance_setconf`, куда
+/// Address/DNS/MTU намеренно не попадают).
+///
+/// `client_private_key` — приватный ключ клиента (выпущенный сервером или
+/// сгенерированный на клиенте); публичный ключ сервера выводится из
+/// `entrance.awg.private_key`, приватный ключ входа в вывод не попадает.
+pub fn entrance_client_config(
+    state: &State,
+    user_name: &str,
+    client_private_key: &str,
+    dns: IpAddr,
+    allowed_ips: &str,
+    keepalive_secs: u16,
+) -> Result<String, AwgConfigError> {
+    state.validate()?;
+    let inbound = state
+        .entrance
+        .awg
+        .as_ref()
+        .ok_or(AwgConfigError::MissingEntranceAwg)?;
+    let user = state
+        .users
+        .iter()
+        .find(|user| user.name == user_name)
+        .ok_or_else(|| AwgConfigError::UserNotFound(user_name.to_string()))?;
+    // Проверка заодно валидирует ключ клиента (иначе конфиг был бы битым).
+    let client_public = x25519_public(client_private_key)?;
+    if !client_public.eq_ignore_ascii_case(user.awg_public_key.trim()) {
+        return Err(AwgConfigError::InvalidKey);
+    }
+    let server_public = x25519_public(&inbound.private_key)?;
+
+    let mut out = String::new();
+    out.push_str(
+        "[Interface]
+",
+    );
+    writeln!(out, "PrivateKey = {}", client_private_key.trim()).expect("запись в String");
+    // Маска — из подсети входа: приложение требует префикс, а состояние
+    // хранит адрес хоста.
+    writeln!(
+        out,
+        "Address = {}/{}",
+        user.awg_address,
+        inbound.subnet.prefix_len()
+    )
+    .expect("запись в String");
+    writeln!(out, "DNS = {dns}").expect("запись в String");
+    writeln!(out, "MTU = {}", inbound.mtu).expect("запись в String");
+    write_obfuscation(&mut out, inbound);
+
+    out.push_str(
+        "
+[Peer]
+",
+    );
+    writeln!(out, "PublicKey = {server_public}").expect("запись в String");
+    writeln!(out, "AllowedIPs = {allowed_ips}").expect("запись в String");
+    writeln!(
+        out,
+        "Endpoint = {}",
+        format_endpoint(&state.entrance.domain, inbound.listen_port)
+    )
+    .expect("запись в String");
+    writeln!(out, "PersistentKeepalive = {keepalive_secs}").expect("запись в String");
+    Ok(out)
+}
+
+/// Параметры входа для случая «ключи сгенерированы на клиенте»: то, что
+/// вводят руками в приложении. Секретов нет ни в каком виде.
+pub fn entrance_client_params(
+    state: &State,
+    user_name: &str,
+    dns: IpAddr,
+) -> Result<String, AwgConfigError> {
+    state.validate()?;
+    let inbound = state
+        .entrance
+        .awg
+        .as_ref()
+        .ok_or(AwgConfigError::MissingEntranceAwg)?;
+    let user = state
+        .users
+        .iter()
+        .find(|user| user.name == user_name)
+        .ok_or_else(|| AwgConfigError::UserNotFound(user_name.to_string()))?;
+    let server_public = x25519_public(&inbound.private_key)?;
+
+    let mut out = String::new();
+    out.push_str("Сервер (PublicKey) : ");
+    writeln!(out, "{server_public}").expect("запись в String");
+    writeln!(
+        out,
+        "Endpoint           : {}",
+        format_endpoint(&state.entrance.domain, inbound.listen_port)
+    )
+    .expect("запись в String");
+    writeln!(
+        out,
+        "Address (туннель)  : {}/{}",
+        user.awg_address,
+        inbound.subnet.prefix_len()
+    )
+    .expect("запись в String");
+    writeln!(out, "AllowedIPs         : {DEFAULT_TUNNEL_ALLOWED_IPS}").expect("запись в String");
+    writeln!(out, "DNS                : {dns}").expect("запись в String");
+    writeln!(out, "MTU                : {}", inbound.mtu).expect("запись в String");
+    writeln!(out, "PersistentKeepalive: {DEFAULT_TUNNEL_KEEPALIVE_SECS}").expect("запись в String");
+    out.push_str("Обфускация 3.1     :");
+    if inbound.obfuscation.is_empty() {
+        out.push_str(
+            " нет параметров
+",
+        );
+    } else {
+        out.push('\n');
+        for (key, value) in &inbound.obfuscation {
+            writeln!(out, "  {key} = {value}").expect("запись в String");
+        }
+    }
+    Ok(out)
+}
+
+/// Параметры обфускации 3.1 в формате конфига (порядок — из BTreeMap,
+/// байт-в-байт по значениям).
+fn write_obfuscation(out: &mut String, inbound: &crate::state::AwgInbound) {
+    for (key, value) in &inbound.obfuscation {
+        writeln!(out, "{key} = {value}").expect("запись в String");
+    }
 }
 
 /// Генерирует содержимое `awg setconf` для серверного входа.
@@ -223,6 +406,146 @@ mod tests {
             default_route: DefaultRoute::Balancer,
             panel: Panel::default(),
         }
+    }
+
+    /// Состояние с настоящими base64-ключами (для функций вывода/генерации).
+    /// Приватный ключ входа — вектор Alice из RFC 7748.
+    fn state_with_real_keys() -> State {
+        let mut state = state_with_users();
+        state.entrance.awg.as_mut().unwrap().private_key = ALICE_PRIVATE.to_string();
+        // каждому пользователю — своя пара (дубли ключей валидация отвергает)
+        for user in &mut state.users {
+            user.awg_public_key = generate_awg_keypair().unwrap().1;
+        }
+        state
+    }
+
+    const ALICE_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
+    const ALICE_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+
+    #[test]
+    fn x25519_public_matches_rfc7748_vector() {
+        assert_eq!(x25519_public(ALICE_PRIVATE).unwrap(), ALICE_PUBLIC);
+        // пробелы/переносы в ключе не ломают вывод
+        assert_eq!(
+            x25519_public(&format!(" {ALICE_PRIVATE}\n")).unwrap(),
+            ALICE_PUBLIC
+        );
+        assert_eq!(
+            x25519_public("не-ключ").unwrap_err(),
+            AwgConfigError::InvalidKey
+        );
+        assert_eq!(
+            x25519_public(&BASE64.encode([7u8; 31])).unwrap_err(),
+            AwgConfigError::InvalidKey
+        );
+    }
+
+    #[test]
+    fn generated_keypair_is_consistent_and_fresh() {
+        let (private_a, public_a) = generate_awg_keypair().unwrap();
+        let (private_b, public_b) = generate_awg_keypair().unwrap();
+        assert_eq!(x25519_public(&private_a).unwrap(), public_a);
+        assert_ne!(private_a, private_b, "пары не должны повторяться");
+        assert_ne!(public_a, public_b);
+    }
+
+    #[test]
+    fn entrance_client_config_has_all_client_fields_and_no_server_secret() {
+        let mut state = state_with_real_keys();
+        let (client_private, _) = generate_awg_keypair().unwrap();
+        state.users[0].awg_public_key = x25519_public(&client_private).unwrap();
+        let config = entrance_client_config(
+            &state,
+            "alice",
+            &client_private,
+            DEFAULT_TUNNEL_DNS,
+            DEFAULT_TUNNEL_ALLOWED_IPS,
+            DEFAULT_TUNNEL_KEEPALIVE_SECS,
+        )
+        .unwrap();
+
+        assert!(config.contains("[Interface]"));
+        assert!(config.contains(&format!("PrivateKey = {client_private}")));
+        // адрес пользователя с маской подсети входа (не /32)
+        assert!(config.contains("Address = 10.9.0.2/24"), "{config}");
+        assert!(config.contains("DNS = 77.88.8.8"));
+        assert!(config.contains("MTU = 1280"));
+        // обфускация 3.1 перенесена байт-в-байт
+        assert!(config.contains("Jc = 4"));
+        assert!(config.contains("Jmin = 10"));
+        assert!(config.contains("Jmax = 50"));
+        assert!(config.contains("S1 = 64"));
+        assert!(config.contains("H1 = 123456789"));
+        assert!(config.contains("[Peer]"));
+        // публичный ключ сервера выведен из приватного ключа входа
+        assert!(config.contains(&format!("PublicKey = {ALICE_PUBLIC}")));
+        assert!(config.contains("AllowedIPs = 0.0.0.0/0"));
+        assert!(config.contains("Endpoint = vpn.example.org:443"));
+        assert!(config.contains("PersistentKeepalive = 25"));
+        // секрет входа в клиентский конфиг не попадает
+        assert!(!config.contains("entrance-awg-private-key"));
+        assert!(!config.contains(ALICE_PRIVATE));
+    }
+
+    #[test]
+    fn entrance_client_config_rejects_mismatched_key_and_missing_entrance() {
+        let mut state = state_with_real_keys();
+        let (client_private, _) = generate_awg_keypair().unwrap();
+        // ключ клиента не совпадает с публичным ключом в состоянии
+        let error = entrance_client_config(
+            &state,
+            "alice",
+            &client_private,
+            DEFAULT_TUNNEL_DNS,
+            DEFAULT_TUNNEL_ALLOWED_IPS,
+            DEFAULT_TUNNEL_KEEPALIVE_SECS,
+        )
+        .unwrap_err();
+        assert_eq!(error, AwgConfigError::InvalidKey);
+
+        // неизвестный пользователь
+        state.users[0].awg_public_key = x25519_public(&client_private).unwrap();
+        assert_eq!(
+            entrance_client_params(&state, "nobody", DEFAULT_TUNNEL_DNS).unwrap_err(),
+            AwgConfigError::UserNotFound("nobody".to_string())
+        );
+
+        // нет параметров AWG-входа
+        let mut no_awg = state.clone();
+        no_awg.entrance.awg = None;
+        no_awg.users.clear();
+        assert_eq!(
+            entrance_client_config(
+                &no_awg,
+                "alice",
+                &client_private,
+                DEFAULT_TUNNEL_DNS,
+                DEFAULT_TUNNEL_ALLOWED_IPS,
+                DEFAULT_TUNNEL_KEEPALIVE_SECS,
+            )
+            .unwrap_err(),
+            AwgConfigError::MissingEntranceAwg
+        );
+    }
+
+    #[test]
+    fn entrance_client_params_lists_values_without_secrets() {
+        let state = state_with_real_keys();
+        let params = entrance_client_params(&state, "alice", DEFAULT_TUNNEL_DNS).unwrap();
+        assert!(
+            params.contains(&format!("PublicKey) : {ALICE_PUBLIC}")),
+            "{params}"
+        );
+        assert!(params.contains("Endpoint           : vpn.example.org:443"));
+        assert!(params.contains("Address (туннель)  : 10.9.0.2/24"));
+        assert!(params.contains("MTU                : 1280"));
+        assert!(params.contains("Jc = 4"));
+        // ни один приватный ключ не выведен
+        assert!(!params.contains("PrivateKey"));
+        assert!(!params.contains(ALICE_PRIVATE));
+        assert!(!params.contains("entrance-awg-private-key"));
+        assert!(!params.contains(&state.users[0].awg_public_key));
     }
 
     #[test]

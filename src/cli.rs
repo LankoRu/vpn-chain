@@ -218,6 +218,34 @@ pub enum AwgCommand {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Выпустить подключение к входу по AmneziaWG 3.1 для пользователя:
+    /// готовый конфиг для импорта в приложение (или параметры входа, если
+    /// ключи сгенерированы на клиенте).
+    Client {
+        /// Имя пользователя из состояния.
+        user: String,
+        /// Публичный ключ клиента (base64): состояние получает его, а на экран
+        /// выводятся только параметры входа — без секретов.
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Приватный ключ клиента (base64); по умолчанию генерируется новый
+        /// вместе с публичным.
+        #[arg(long)]
+        private_key: Option<String>,
+        /// DNS туннеля клиента.
+        #[arg(long, default_value = "77.88.8.8")]
+        dns: std::net::IpAddr,
+        /// AllowedIPs клиента (по умолчанию весь трафик в туннель: разделение
+        /// RU/заблокированное делает роутинг на входе).
+        #[arg(long, default_value = "0.0.0.0/0")]
+        allowed_ips: String,
+        /// PersistentKeepalive, сек.
+        #[arg(long, default_value_t = 25)]
+        keepalive: u16,
+        /// Куда записать конфиг (права 0600); по умолчанию — печать в stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 /// Операции с выходами.
@@ -905,7 +933,158 @@ fn cmd_awg(state_path: &Path, command: AwgCommand, runner: &dyn CommandRunner) -
                 None => println!("AWG-интерфейсы сняты"),
             }
         }
+        AwgCommand::Client {
+            user,
+            public_key,
+            private_key,
+            dns,
+            allowed_ips,
+            keepalive,
+            out,
+        } => cmd_awg_client(
+            state_path,
+            state,
+            AwgClientArgs {
+                user,
+                public_key,
+                private_key,
+                dns,
+                allowed_ips,
+                keepalive,
+                out,
+            },
+        )?,
     }
+    Ok(())
+}
+
+/// Аргументы `awg client` (группировка, чтобы не разрастаться параметрами).
+struct AwgClientArgs {
+    user: String,
+    public_key: Option<String>,
+    private_key: Option<String>,
+    dns: std::net::IpAddr,
+    allowed_ips: String,
+    keepalive: u16,
+    out: Option<PathBuf>,
+}
+
+/// Выпуск подключения к входу по AmneziaWG 3.1.
+///
+/// Два режима ключей:
+/// * по умолчанию сервер генерирует пару, кладёт публичный ключ в состояние и
+///   печатает готовый конфиг (приватный ключ клиента — только в выводе/файле,
+///   в `state.json` его нет);
+/// * с `--public-key` клиент принёс свой публичный ключ: состояние получает его,
+///   а на экран выводятся параметры входа без секретов.
+///
+/// Смена ключа отзывает ранее выданный конфиг, поэтому следующим шагом нужен
+/// `awg apply` (или рестарт `vpn-chain-awg@awg-in.service`).
+fn cmd_awg_client(state_path: &Path, mut state: State, args: AwgClientArgs) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if state.entrance.awg.is_none() {
+        anyhow::bail!(
+            "параметры AWG-входа не заданы (entrance.awg): подключение по AmneziaWG              невозможен — сначала задайте ключ, порт, подсеть и обфускацию"
+        );
+    }
+    if !state.users.iter().any(|found| found.name == args.user) {
+        anyhow::bail!(
+            "пользователь `{}` не найден; есть: {}",
+            args.user,
+            if state.users.is_empty() {
+                "нет ни одного".to_string()
+            } else {
+                state
+                    .users
+                    .iter()
+                    .map(|found| found.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+    }
+
+    match args.public_key.as_deref() {
+        // Ключи на стороне клиента: секреты с сервера не уходят.
+        Some(raw) => {
+            let public = crate::awg::normalize_key(raw)
+                .map_err(|e| anyhow::anyhow!("публичный ключ клиента: {e}"))?;
+            state
+                .set_user_awg_identity(&args.user, &public, None)
+                .map_err(|e| anyhow::anyhow!("смена AWG-identity: {e}"))?;
+            save_state(state_path, &state)?;
+            print!(
+                "{}",
+                crate::awg::entrance_client_params(&state, &args.user, args.dns)
+                    .map_err(|e| anyhow::anyhow!("параметры входа: {e}"))?
+            );
+            println!(
+                "(пользователь `{}`): введите их в приложении AmneziaWG.",
+                args.user
+            );
+        }
+        // Полный конфиг: пара генерируется на сервере.
+        None => {
+            let client_private = match args.private_key.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    crate::awg::normalize_key(&trimmed)
+                        .map_err(|e| anyhow::anyhow!("приватный ключ клиента: {e}"))?;
+                    trimmed
+                }
+                None => {
+                    crate::awg::generate_awg_keypair()
+                        .map_err(|e| anyhow::anyhow!("генерация пары ключей: {e}"))?
+                        .0
+                }
+            };
+            let client_public = crate::awg::x25519_public(&client_private)
+                .map_err(|e| anyhow::anyhow!("вывод публичного ключа: {e}"))?;
+            state
+                .set_user_awg_identity(&args.user, &client_public, None)
+                .map_err(|e| anyhow::anyhow!("смена AWG-identity: {e}"))?;
+            let config = crate::awg::entrance_client_config(
+                &state,
+                &args.user,
+                &client_private,
+                args.dns,
+                &args.allowed_ips,
+                args.keepalive,
+            )
+            .map_err(|e| anyhow::anyhow!("клиентский конфиг: {e}"))?;
+            save_state(state_path, &state)?;
+            match args.out.as_deref() {
+                Some(path) => {
+                    let mut handle = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        // конфиг содержит приватный ключ клиента
+                        .mode(0o600)
+                        .open(path)
+                        .with_context(|| format!("запись `{}`", path.display()))?;
+                    handle
+                        .write_all(config.as_bytes())
+                        .with_context(|| format!("запись `{}`", path.display()))?;
+                    println!("конфиг записан: {} (0600)", path.display());
+                }
+                None => print!("{config}"),
+            }
+        }
+    }
+
+    println!(
+        "следующий шаг: переприменить вход — `vpn-chain --state {} awg apply` \
+         (или `systemctl restart vpn-chain-awg@awg-in.service`)",
+        state_path.display()
+    );
+    println!(
+        "внимание: перевыпуск меняет AWG-identity пользователя `{}` — \
+         ранее выданный конфиг перестанет работать",
+        args.user
+    );
     Ok(())
 }
 
@@ -1117,6 +1296,52 @@ mod tests {
             Command::Exit {
                 command: ExitCommand::Remove { name }
             } if name == "se"
+        ));
+    }
+
+    #[test]
+    fn parses_awg_client_and_defaults() {
+        use crate::cli::AwgCommand;
+        let cli = Cli::try_parse_from(["vpn-chain", "awg", "client", "alice"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Awg {
+                command: AwgCommand::Client { ref user, .. }
+            } if user == "alice"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "vpn-chain",
+            "awg",
+            "client",
+            "alice",
+            "--public-key",
+            "AAA=",
+            "--dns",
+            "1.1.1.1",
+            "--allowed-ips",
+            "0.0.0.0/1,128.0.0.0/1",
+            "--keepalive",
+            "15",
+            "--out",
+            "/tmp/a.conf",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Awg {
+                command: AwgCommand::Client {
+                    public_key: Some(ref key),
+                    dns,
+                    ref allowed_ips,
+                    keepalive: 15,
+                    ref out,
+                    ..
+                }
+            } if key == "AAA="
+                && dns.to_string() == "1.1.1.1"
+                && allowed_ips == "0.0.0.0/1,128.0.0.0/1"
+                && out.as_ref().is_some_and(|path| path == &std::path::PathBuf::from("/tmp/a.conf"))
         ));
     }
 

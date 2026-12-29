@@ -208,6 +208,14 @@ fn matrix() -> Vec<(&'static str, State)> {
     no_users.exits = vec![full_exit("se", 0x100)];
     cases.push(("без пользователей", no_users));
 
+    // AWG-вход не настроен: tproxy-инбаунд и правила по нему не рендерятся —
+    // конфиг обязан оставаться валидным без публичного dokodemo-слушателя.
+    let mut no_awg_entrance = base_state();
+    no_awg_entrance.entrance.awg = None;
+    no_awg_entrance.users.clear();
+    no_awg_entrance.exits = vec![full_exit("se", 0x100)];
+    cases.push(("AWG-вход не настроен", no_awg_entrance));
+
     let mut two_pins = base_state();
     two_pins.exits = vec![full_exit("se", 0x100), full_exit("nl", 0x101)];
     two_pins.pins = vec![

@@ -410,3 +410,223 @@ fn awg_setup_of_unknown_interface_fails() {
         "неожиданная ошибка: {error:#}"
     );
 }
+
+// --- выдача клиентского конфига AWG-входа (awg client) ---
+
+/// Приватный ключ входа из RFC 7748 (Alice) — нужен валидный base64-ключ,
+/// чтобы выводить публичный ключ сервера.
+const ENTRANCE_AWG_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
+const ENTRANCE_AWG_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+
+/// Состояние с настоящими ключами (fake-строки в выборке не годятся: ключи
+/// выводятся через x25519).
+fn write_state_with_keys(dir: &TempDir) -> PathBuf {
+    let mut state = sample_state();
+    state.entrance.awg.as_mut().unwrap().private_key = ENTRANCE_AWG_PRIVATE.to_string();
+    state.users[0].awg_public_key = vpn_chain::awg::generate_awg_keypair().unwrap().1;
+    let path = dir.join("state.json");
+    save_state(&path, &state).expect("запись состояния");
+    path
+}
+
+fn key_of_private(private: &str) -> String {
+    vpn_chain::awg::x25519_public(private).unwrap()
+}
+
+#[test]
+fn awg_client_writes_ready_conf_and_updates_identity() {
+    let dir = TempDir::new("client-conf");
+    let state = write_state_with_keys(&dir);
+    let conf = dir.join("alice-awg.conf");
+    let runner = MockRunner::default();
+
+    run_cli(
+        &[
+            "vpn-chain",
+            "--state",
+            state.to_str().unwrap(),
+            "awg",
+            "client",
+            "alice",
+            "--out",
+            conf.to_str().unwrap(),
+        ],
+        &runner,
+    )
+    .unwrap();
+
+    let text = fs::read_to_string(&conf).expect("конфиг записан");
+    assert!(text.contains("[Interface]"), "{text}");
+    assert!(text.contains("[Peer]"), "{text}");
+    assert!(text.contains("Address = 10.9.0.2/24"), "{text}");
+    assert!(text.contains("DNS = 77.88.8.8"), "{text}");
+    assert!(text.contains("MTU = 1280"), "{text}");
+    assert!(text.contains("Endpoint = vpn.example.org:443"), "{text}");
+    assert!(text.contains("PersistentKeepalive = 25"), "{text}");
+    assert!(
+        text.contains(&format!("PublicKey = {ENTRANCE_AWG_PUBLIC}")),
+        "публичный ключ сервера не выведен: {text}"
+    );
+    // секрет входа в клиентский конфиг не попадает
+    assert!(!text.contains(ENTRANCE_AWG_PRIVATE), "{text}");
+
+    // приватный ключ клиента из конфига согласован с состоянием
+    let private = text
+        .lines()
+        .find_map(|line| line.strip_prefix("PrivateKey = "))
+        .expect("PrivateKey в конфиге")
+        .trim()
+        .to_string();
+    let st = vpn_chain::cli::load_state(&state).unwrap();
+    assert_eq!(st.users[0].awg_public_key, key_of_private(&private));
+
+    // файл с приватным ключом — только для владельца
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&conf).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "права конфига: {mode:o}");
+    }
+}
+
+#[test]
+fn awg_client_repeat_rotates_identity() {
+    let dir = TempDir::new("client-rotate");
+    let state = write_state_with_keys(&dir);
+    let first = dir.join("first.conf");
+    let second = dir.join("second.conf");
+    let runner = MockRunner::default();
+    let base = [
+        "vpn-chain",
+        "--state",
+        state.to_str().unwrap(),
+        "awg",
+        "client",
+        "alice",
+    ];
+
+    run_cli(
+        &[&base[..], &["--out", first.to_str().unwrap()][..]].concat(),
+        &runner,
+    )
+    .unwrap();
+    let key_first = vpn_chain::cli::load_state(&state).unwrap().users[0]
+        .awg_public_key
+        .clone();
+    run_cli(
+        &[&base[..], &["--out", second.to_str().unwrap()][..]].concat(),
+        &runner,
+    )
+    .unwrap();
+    let key_second = vpn_chain::cli::load_state(&state).unwrap().users[0]
+        .awg_public_key
+        .clone();
+
+    assert_ne!(key_first, key_second, "перевыпуск должен менять identity");
+    // старый конфиг больше не соответствует состоянию
+    let old = fs::read_to_string(&first).unwrap();
+    let old_private = old
+        .lines()
+        .find_map(|line| line.strip_prefix("PrivateKey = "))
+        .unwrap()
+        .trim();
+    assert_ne!(key_of_private(old_private), key_second);
+}
+
+#[test]
+fn awg_client_accepts_client_generated_public_key() {
+    let dir = TempDir::new("client-pub");
+    let state = write_state_with_keys(&dir);
+    let runner = MockRunner::default();
+    let client_public = vpn_chain::awg::generate_awg_keypair().unwrap().1;
+
+    run_cli(
+        &[
+            "vpn-chain",
+            "--state",
+            state.to_str().unwrap(),
+            "awg",
+            "client",
+            "alice",
+            "--public-key",
+            &client_public,
+        ],
+        &runner,
+    )
+    .unwrap();
+
+    let st = vpn_chain::cli::load_state(&state).unwrap();
+    assert_eq!(st.users[0].awg_public_key, client_public);
+    // конфиг не писался: секретов на сервере нет
+    assert_eq!(
+        fs::read_dir(&dir.path).unwrap().count(),
+        1,
+        "в временной директории должен быть только state.json"
+    );
+}
+
+#[test]
+fn awg_client_rejects_bad_input_without_touching_state() {
+    let dir = TempDir::new("client-bad");
+    let state = write_state_with_keys(&dir);
+    let runner = MockRunner::default();
+    let before = fs::read_to_string(&state).unwrap();
+    let base = [
+        "vpn-chain",
+        "--state",
+        state.to_str().unwrap(),
+        "awg",
+        "client",
+    ];
+
+    // кривой публичный ключ
+    let error = run_cli(
+        &[&base[..], &["alice", "--public-key", "не-ключ"][..]].concat(),
+        &runner,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("публичный ключ клиента"), "{error}");
+
+    // неизвестный пользователь
+    let error = run_cli(&[&base[..], &["nobody"][..]].concat(), &runner)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("не найден"), "{error}");
+    assert!(
+        error.contains("alice"),
+        "должен перечислить доступных: {error}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(&state).unwrap(),
+        before,
+        "состояние не тронуто"
+    );
+}
+
+#[test]
+fn awg_client_requires_awg_entrance() {
+    let dir = TempDir::new("client-noawg");
+    let mut state = sample_state();
+    state.entrance.awg = None;
+    state.users.clear();
+    let path = dir.join("state.json");
+    save_state(&path, &state).unwrap();
+    let runner = MockRunner::default();
+
+    let error = run_cli(
+        &[
+            "vpn-chain",
+            "--state",
+            path.to_str().unwrap(),
+            "awg",
+            "client",
+            "alice",
+        ],
+        &runner,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("entrance.awg"), "{error}");
+}

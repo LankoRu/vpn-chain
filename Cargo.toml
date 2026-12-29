@@ -17,6 +17,8 @@ sha2 = "0.10"
 thiserror = "2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 tiny_http = "0.12"
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+getrandom = "0.2"
 
 [lints.rust]
 unsafe_code = "forbid"

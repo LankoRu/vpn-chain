@@ -62,6 +62,59 @@ unset link
 в состояние, не поднимает туннель и не перезапускает Xray. Если ссылка не содержит
 полного профиля, экспортируйте клиентский `.conf` и передайте путь в `--awg`.
 
+## Подключение клиента к входу по AmneziaWG 3.1
+
+Вход (UDP/443 на русском VPS) поднимается из состояния, а клиентский конфиг
+выпускает команда `awg client`. Она меняет AWG-identity пользователя в
+`state.json`, поэтому после неё нужен переприменение входа.
+
+```bash
+# 1. выпустить конфиг (пара ключей генерируется на сервере)
+vpn-chain --state /etc/vpn-chain/state.json awg client <user> --out /root/<user>.conf
+# 2. применить новый пир ко входу
+vpn-chain --state /etc/vpn-chain/state.json awg apply
+#    или systemctl restart vpn-chain-awg@awg-in.service
+```
+
+Файл пишется с правами 0600 (в нём приватный ключ клиента); без `--out` конфиг
+печатается в stdout. Дальше — импорт в приложение AmneziaWG.
+
+Что попадает в конфиг (из состояния, без ручных значений):
+
+| Поле | Источник |
+|---|---|
+| `PrivateKey` | сгенерированная пара (или `--private-key`) |
+| `Address` | `users[].awg_address` + маска `entrance.awg.subnet` |
+| `DNS`, `MTU` | `--dns` (по умолчанию RU-резолвер 77.88.8.8), `entrance.awg.mtu` |
+| `Jc/Jmin/Jmax/S1/S2/H1…` | `entrance.awg.obfuscation` байт-в-байт |
+| `PublicKey` | выводится из `entrance.awg.private_key` (x25519) — сам приватный ключ входа наружу не уходит |
+| `Endpoint` | `entrance.domain` : `entrance.awg.listen_port` |
+| `AllowedIPs`, `PersistentKeepalive` | `--allowed-ips` (по умолчанию `0.0.0.0/0`), `--keepalive` (25) |
+
+`AllowedIPs = 0.0.0.0/0` намеренно: весь трафик идёт в туннель, а разделение
+«RU напрямую / заблокированное через выход» делает роутинг на входе (private,
+RU-списки, пины, `bal-auto`).
+
+### Если ключи генерирует клиент
+
+Приложение AmneziaWG может создать пару само. Тогда публичный ключ приносит
+клиент:
+
+```bash
+vpn-chain --state /etc/vpn-chain/state.json awg client <user> --public-key <base64-ключ-клиента>
+```
+
+Команда запишет ключ в состояние и напечатает **параметры входа** (PublicKey
+сервера, endpoint, туннельный IP, MTU, DNS, обфускация) — их вводят в
+приложение руками. Ни один приватный ключ при этом с сервера не уходит.
+
+### Ротация и отзыв
+
+Повторный `awg client <user>` без `--public-key` генерирует новую пару: старый
+выданный конфиг перестаёт работать (это и есть отзыв устройства), новый пир
+появляется после `awg apply`. Удаление пользователя (`m5-users-stats`) уберёт
+его из setconf входа тем же путём.
+
 ## Команды
 
 ```
@@ -69,6 +122,7 @@ vpn-chain --state state.json awg apply              # поднять вход и
 vpn-chain --state state.json awg release            # снять всё
 vpn-chain --state state.json awg release --name se  # снять один выход
 vpn-chain --state state.json awg-setup awg-in       # настроить поднятый интерфейс
+vpn-chain --state state.json awg client <user>      # выпустить подключение к входу
 ```
 
 `awg apply` идемпотентен: существующий интерфейс не пересоздаётся, правила
@@ -88,6 +142,40 @@ ExecStartPost=vpn-chain --state /etc/vpn-chain/state.json awg-setup %i
 `amneziawg-go` поднимает интерфейс, `awg-setup %i` применяет к нему конфиг из
 состояния (`awg setconf`, `ip addr`, `ip link`, политика fwmark, nft-правила
 входа для `awg-in`). Экземпляр `%i` — имя интерфейса: `awg-in` или `awg-<выход>`.
+
+## Развёртывание AWG-входа на русском VPS (только по явной команде)
+
+Локально проверено на моках; на входе шаги не выполнялись. Порядок:
+
+1. `render` + apply и **diff до/после**: при настроенном `entrance.awg`
+   изменений быть не должно (dokodemo-door `awg-tproxy` уже в конфиге); при
+   ненастроенном — рендер убирает инбаунд 12345, это рестарт xray и обрыв
+   сессий, согласуй окно.
+2. Установить юнит: `install -m 644 config/vpn-chain-awg@.service.tpl
+   /etc/systemd/system/vpn-chain-awg@.service` (копировать **без** суффикса
+   `.tpl`!), `systemctl daemon-reload`.
+3. Открыть UDP: `ufw allow 443/udp` (порт в согласованном списке наружу) и
+   `ufw status`. Проверить с аварийным таймером отката, как при включении ufw.
+4. Поднять вход: `systemctl enable --now vpn-chain-awg@awg-in.service`
+   (или `vpn-chain awg apply`). Должны появиться: интерфейс `awg-in`,
+   слушатель `443/udp`, `ip route ... table 100`,
+   `ip rule fwmark 0x1 lookup 100`, nft-таблица `vpn_chain`.
+5. Проверить порядок nft и ufw — это место, где схема может не сработать:
+   собственная цепочка `input` в таблице `vpn_chain` имеет priority `filter`
+   (0) и выполняется **после** ufw-цепочек (-150/-100), а `meta mark 1 accept`
+   обязателен для TPROXY-пакетов с dport ≠ 443. После подключения клиента
+   смотри счётчики `nft list chain inet vpn_chain input` и
+   `nft list chain inet filter ufw-before-input`; если пакеты с маркой 1
+   доходят до deny — поднимай priority нашей цепочки выше ufw (и фиксируй это
+   здесь же).
+6. Проверить живьём: `awg show` (handshake ≠ «never», transfer растёт),
+   `ping <адрес входа в подсети>` с клиента, затем запрос к заблокированному
+   сайту (ожидание — через выход) и к RU-сайту (ожидание — напрямую). Строки
+   `[awg-tproxy -> ...]` видны в бегущем списке панели.
+7. Откат: `vpn-chain awg release --name`-режим не подходит (это выход) —
+   `systemctl disable --now vpn-chain-awg@awg-in.service`, затем
+   `vpn-chain awg release` (снимет nft/таблицу 100 и вход) и
+   `ufw delete allow 443/udp`.
 
 ## Ограничения
 

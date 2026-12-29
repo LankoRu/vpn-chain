@@ -6,8 +6,9 @@
 выходов, строгие пины сайтов на выход, восстановительный автомат с ротацией
 конфигураций.
 
-**Статус:** исследование и согласование завершены, реализация не начата.
-Работа идёт по OpenSpec (spec-driven development).
+**Статус:** вехи M1–M9 реализованы (состояние, рендер, списки, AWG, выходы,
+перебор, восстановитель, CI, панель), работа идёт по OpenSpec
+(spec-driven development).
 
 Репозиторий: [github.com/LankoRu/vpn-chain](https://github.com/LankoRu/vpn-chain).
 Стек: **Rust** (единый статический бинарь `vpn-chain`), bash-установщик,
@@ -45,8 +46,11 @@ Loyalsoldier, валидирует их по порогам, атомарно п
 `vpn-chain awg apply` поднимает AWG-вход (`awg-in`) и выходы (`awg-<имя>`) через
 userspace `amneziawg-go`, настраивает маршрутизацию по fwmark и nft-правила
 tproxy; `awg release` снимает их. Юнит `vpn-chain-awg@` поднимает интерфейс и
-вызывает `vpn-chain awg-setup %i`. Userspace-режим, марки, tproxy и ограничения
-описаны в [`docs/awg.md`](docs/awg.md).
+вызывает `vpn-chain awg-setup %i`. Клиентское подключение к **входу** по
+AmneziaWG 3.1 выпускает `vpn-chain awg client <user>` — готовый конфиг для
+импорта в приложение (или параметры входа, если ключи генерирует клиент:
+`--public-key`). Userspace-режим, марки, tproxy, выдача конфига и runbook
+развёртывания входа описаны в [`docs/awg.md`](docs/awg.md).
 
 ## Перебор протоколов выходов (fallback)
 

@@ -84,7 +84,14 @@ pub fn render_value(state: &State, lists: &Lists) -> Result<Value, RenderError> 
     state.validate()?;
     let lists = lists.normalized();
 
-    let mut inbounds = vec![reality_inbound(state), tproxy_inbound(), api_inbound()];
+    // tproxy-инбаунд — только при настроенном AWG-входе: без него это
+    // публичный dokodemo-door-слушатель без аутентификации (закрыт был лишь
+    // ufw), а состояние обязано быть единственным источником правды.
+    let mut inbounds = vec![reality_inbound(state)];
+    if state.entrance.awg.is_some() {
+        inbounds.push(tproxy_inbound());
+    }
+    inbounds.push(api_inbound());
     let mut outbounds = Vec::new();
     let mut balancers = Vec::new();
     let mut probe_subjects = Vec::new();
@@ -448,22 +455,26 @@ fn routing_rules(
     // QUIC с AWG-входа блокируется (UDP через tproxy не идёт в XHTTP, D4).
     rules.extend(socks_rules.iter().cloned());
     rules.push(json!({"type": "field", "inboundTag": [API_TAG], "outboundTag": API_TAG}));
-    rules.push(json!({
-        "type": "field",
-        "inboundTag": [TPROXY_INBOUND_TAG],
-        // DNS пиров бывает и по TCP (RFC 7766): перехватываем оба транспорта,
-        // иначе TCP/53 уходил бы в туннель мимо dns-модуля.
-        "network": "tcp,udp",
-        "port": 53,
-        "outboundTag": DNS_OUTBOUND_TAG,
-    }));
-    rules.push(json!({
-        "type": "field",
-        "inboundTag": [TPROXY_INBOUND_TAG],
-        "network": "udp",
-        "port": 443,
-        "outboundTag": BLOCK_TAG,
-    }));
+    // Правила по tproxy-инбаунду эмитятся только вместе с самим инбаундом
+    // (см. render_value): ссылка на несуществующий inboundTag — ошибка в xray.
+    if state.entrance.awg.is_some() {
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": [TPROXY_INBOUND_TAG],
+            // DNS пиров бывает и по TCP (RFC 7766): перехватываем оба транспорта,
+            // иначе TCP/53 уходил бы в туннель мимо dns-модуля.
+            "network": "tcp,udp",
+            "port": 53,
+            "outboundTag": DNS_OUTBOUND_TAG,
+        }));
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": [TPROXY_INBOUND_TAG],
+            "network": "udp",
+            "port": 443,
+            "outboundTag": BLOCK_TAG,
+        }));
+    }
 
     // private → direct.
     rules.push(json!({"type": "field", "ip": ["geoip:private"], "outboundTag": DIRECT_TAG}));
@@ -708,6 +719,15 @@ mod tests {
             .iter()
             .find(|i| i["tag"] == tag)
             .unwrap_or_else(|| panic!("inbound {tag} не найден"))
+    }
+
+    /// Есть ли инбаунд с таким тегом (в отличие от `inbound` — без паники).
+    fn has_inbound(config: &Value, tag: &str) -> bool {
+        config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["tag"] == tag)
     }
 
     fn rules(config: &Value) -> &[Value] {
@@ -1077,6 +1097,47 @@ mod tests {
         let blocked = rule_index(&config, |r| has_str(&r["domain"], "blocked.example.net"));
         assert!(ru < blocked, "RU-правило должно срабатывать раньше списков");
         assert_eq!(rules(&config)[ru]["outboundTag"], "direct");
+    }
+
+    /// tproxy-инбаунд и правила по нему — только при настроенном AWG-входе:
+    /// иначе рендер создаёт публичный dokodemo-door-слушатель без аутентификации.
+    #[test]
+    fn tproxy_inbound_only_with_awg_entrance() {
+        let with = rendered();
+        assert!(
+            has_inbound(&with, "awg-tproxy"),
+            "с AWG-входом инбаунд нужен"
+        );
+        assert!(
+            rules(&with)
+                .iter()
+                .any(|r| r["inboundTag"] == json!(["awg-tproxy"])),
+            "правила по tproxy-инбаунду нужны"
+        );
+
+        let mut state = sample_state();
+        state.entrance.awg = None;
+        // без входа пользователям некуда выделять туннельные адреса
+        state.users.clear();
+        let without = render_value(&state, &sample_lists()).unwrap();
+        assert!(
+            !has_inbound(&without, "awg-tproxy"),
+            "без AWG-входа tproxy-слушатель рендериться не должен"
+        );
+        assert!(
+            !rules(&without)
+                .iter()
+                .any(|r| r["inboundTag"] == json!(["awg-tproxy"])),
+            "правила по несуществующему инбаунду"
+        );
+        // остальной конфиг не пострадал
+        assert!(has_inbound(&without, "reality-in"));
+        assert!(has_inbound(&without, "api"));
+        // детерминированность ветки без AWG-входа
+        assert_eq!(
+            render(&state, &sample_lists()).unwrap(),
+            render(&state, &sample_lists()).unwrap()
+        );
     }
 
     #[test]

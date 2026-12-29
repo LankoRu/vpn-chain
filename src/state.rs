@@ -539,6 +539,9 @@ pub enum StateError {
         reason: String,
     },
 
+    #[error("пользователь `{0}` не найден")]
+    UserNotFound(String),
+
     #[error("домен пина не может быть пустым")]
     EmptyPinDomain,
     #[error("пин для домена `{0}` уже существует")]
@@ -765,6 +768,35 @@ impl State {
         candidate.validate()?;
         *self = candidate;
         Ok(removed)
+    }
+
+    /// Меняет AWG-identity пользователя: публичный ключ пира и (опционально)
+    /// туннельный адрес. Используется выпуском клиентского конфига входа
+    /// (`awg client`): сервер генерирует пару и записывает публичный ключ,
+    /// либо принимает ключ, сгенерированный на клиенте.
+    ///
+    /// Валидация — полным `validate()` на клоне: пустой/дублирующийся ключ,
+    /// чужой адрес или неизвестный пользователь отклоняются, состояние при
+    /// этом не меняется.
+    pub fn set_user_awg_identity(
+        &mut self,
+        user: &str,
+        public_key: &str,
+        address: Option<IpAddr>,
+    ) -> Result<(), StateError> {
+        let mut candidate = self.clone();
+        let found = candidate
+            .users
+            .iter_mut()
+            .find(|found| found.name == user)
+            .ok_or_else(|| StateError::UserNotFound(user.to_string()))?;
+        found.awg_public_key = public_key.trim().to_string();
+        if let Some(address) = address {
+            found.awg_address = address;
+        }
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
     }
 
     /// Добавляет строгий пин. При ошибке состояние не меняется.
@@ -1389,6 +1421,47 @@ mod tests {
         let removed = state.remove_pin("blocked.example").unwrap();
         assert_eq!(removed.exit, "nl");
         assert_eq!(state.pins.len(), 1);
+    }
+
+    #[test]
+    fn set_user_awg_identity_validates_without_mutation() {
+        let mut state = sample_state();
+        state
+            .set_user_awg_identity("alice", "new-public-key", None)
+            .unwrap();
+        assert_eq!(state.users[0].awg_public_key, "new-public-key");
+        // остальные поля не тронуты
+        assert_eq!(state.users[0].reality_uuid, "uuid-alice");
+        assert_eq!(
+            state.users[0].awg_address,
+            "10.9.0.2".parse::<IpAddr>().unwrap()
+        );
+
+        // неизвестный пользователь
+        let before = state.clone();
+        assert_eq!(
+            state.set_user_awg_identity("bob", "key", None).unwrap_err(),
+            StateError::UserNotFound("bob".to_string())
+        );
+        // пустой ключ
+        assert_eq!(
+            state
+                .set_user_awg_identity("alice", "  ", None)
+                .unwrap_err(),
+            StateError::EmptyUserAwgPublicKey("alice".to_string())
+        );
+        // адрес вне подсети входа
+        assert_eq!(
+            state
+                .set_user_awg_identity("alice", "key", Some("10.10.0.9".parse().unwrap()))
+                .unwrap_err(),
+            StateError::UserAwgAddressOutsideSubnet {
+                user: "alice".to_string(),
+                peer: "10.10.0.9".parse().unwrap(),
+                subnet: state.entrance.awg.as_ref().unwrap().subnet,
+            }
+        );
+        assert_eq!(state, before, "при ошибке состояние не меняется");
     }
 
     #[test]
