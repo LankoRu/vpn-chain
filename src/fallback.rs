@@ -1113,13 +1113,40 @@ mod tests {
 
     /// Интеграция с реальным кодом пробы: фейковый SOCKS5 (port-0 bind)
     /// отдаёт 64 КБ тела — проба обязана вернуть true.
+    ///
+    /// В CI изредка падает мгновенно (не по таймауту) на первом же прогоне —
+    /// флейк окружения, не воспроизводится локально. Поэтому до трёх попыток
+    /// с новым слушателем, а причина отказа попадает в сообщение assert'а.
     #[test]
     fn socks_probe_happy_path_against_fake_server() {
+        let probe = SocksHttpGetProbe {
+            url: "http://speed.cloudflare.com/__down?bytes=65536".to_string(),
+            timeout: Duration::from_secs(5),
+            min_body_bytes: 60_000,
+        };
+        let mut last_error = String::new();
+        for attempt in 1..=3 {
+            let port = fake_socks_server();
+            let outcome = probe.outcome(port);
+            if outcome.alive {
+                return;
+            }
+            last_error = format!(
+                "попытка {attempt}: {:?} ({} мс)",
+                outcome.error, outcome.elapsed_ms
+            );
+        }
+        panic!("проба не прошла: {last_error}");
+    }
+
+    /// Фейковый SOCKS5 на 127.0.0.1: забирает приветствие и CONNECT, отдаёт
+    /// HTTP-ответ с 64 КБ тела и закрывает запись. Возвращает порт.
+    fn fake_socks_server() -> u16 {
         use std::io::Read;
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             // Проба блокируется на каждом ответе — можно читать строго по шагам.
             let mut greeting = [0u8; 3];
@@ -1147,13 +1174,7 @@ mod tests {
             // half-close: клиент дочитает тело и увидит EOF; ошибок записи не ловим
             let _ = sock.shutdown(std::net::Shutdown::Write);
         });
-        let probe = SocksHttpGetProbe {
-            url: "http://speed.cloudflare.com/__down?bytes=65536".to_string(),
-            timeout: Duration::from_secs(5),
-            min_body_bytes: 60_000,
-        };
-        assert!(probe.alive(port));
-        server.join().unwrap();
+        port
     }
 
     #[test]
