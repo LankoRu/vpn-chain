@@ -38,13 +38,13 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="panel-nonce" content="{nonce}">
 <title>vpn-chain — каналы и подключения</title>
-<link rel="stylesheet" href="/assets/panel.css">
-<script src="/assets/htmx.min.js"></script>
+<link rel="stylesheet" href="assets/panel.css">
+<script src="assets/htmx.min.js"></script>
 </head><body>
 <header><h1>vpn-chain</h1><span class="muted">русский вход · панель наблюдения</span></header>
-<section id="channels" hx-get="/frag/channels" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
-<section id="conns" hx-get="/frag/conns" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
-<section id="online" hx-get="/frag/online" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
+<section id="channels" hx-get="frag/channels" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
+<section id="conns" hx-get="frag/conns" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
+<section id="online" hx-get="frag/online" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
 <noscript><p>Для автообновления нужен JS (htmx). Обновляйте страницу вручную.</p></noscript>
 </body></html>"#
     )
@@ -201,7 +201,7 @@ fn force_buttons(exit: &str, kind: crate::state::PathKind, is_current: bool) -> 
     let kind_name = kind.suffix();
     let disabled = if is_current { " disabled" } else { "" };
     format!(
-        "<form method=\"post\" action=\"/action/force\" hx-post=\"/action/force\" hx-swap=\"none\">         <input type=\"hidden\" name=\"exit\" value=\"{exit}\">         <input type=\"hidden\" name=\"force\" value=\"{kind}\">         <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">         <button type=\"submit\"{disabled}>{label}</button></form>",
+        "<form method=\"post\" action=\"action/force\" hx-post=\"action/force\" hx-swap=\"none\">         <input type=\"hidden\" name=\"exit\" value=\"{exit}\">         <input type=\"hidden\" name=\"force\" value=\"{kind}\">         <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">         <button type=\"submit\"{disabled}>{label}</button></form>",
         exit = escape(exit),
         kind = kind_name,
         disabled = disabled,
@@ -213,7 +213,7 @@ fn force_buttons(exit: &str, kind: crate::state::PathKind, is_current: bool) -> 
 fn auto_button(exit: &str, is_auto: bool) -> String {
     let disabled = if is_auto { " disabled" } else { "" };
     format!(
-        "<form method=\"post\" action=\"/action/force\" hx-post=\"/action/force\" hx-swap=\"none\">         <input type=\"hidden\" name=\"exit\" value=\"{exit}\">         <input type=\"hidden\" name=\"force\" value=\"auto\">         <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">         <button type=\"submit\"{disabled}>auto</button></form>",
+        "<form method=\"post\" action=\"action/force\" hx-post=\"action/force\" hx-swap=\"none\">         <input type=\"hidden\" name=\"exit\" value=\"{exit}\">         <input type=\"hidden\" name=\"force\" value=\"auto\">         <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">         <button type=\"submit\"{disabled}>auto</button></form>",
         exit = escape(exit),
         disabled = disabled,
     )
@@ -520,7 +520,7 @@ mod tests {
         // предупреждение про расхождение bal-fr (контроллер хочет fr-xhttp, в xray пусто)
         assert!(html.contains("намерение контроллера (fr-xhttp) ≠ override xray (нет)"));
         // кнопки force ведут на action и содержат носитель
-        assert!(html.contains("hx-post=\"/action/force\""));
+        assert!(html.contains("hx-post=\"action/force\""));
         assert!(html.contains("value=\"{nonce}\""));
         let injected = inject_nonce(&html, "abc123");
         assert!(injected.contains("value=\"abc123\""));
@@ -634,11 +634,11 @@ mod tests {
     #[test]
     fn page_polls_fragments_and_loads_local_assets_only() {
         let html = page("nonce123", 2);
-        assert!(html.contains("hx-get=\"/frag/channels\""));
-        assert!(html.contains("hx-get=\"/frag/conns\""));
+        assert!(html.contains("hx-get=\"frag/channels\""));
+        assert!(html.contains("hx-get=\"frag/conns\""));
         assert!(html.contains("hx-trigger=\"every 2000ms\""));
-        assert!(html.contains("src=\"/assets/htmx.min.js\""));
-        assert!(html.contains("href=\"/assets/panel.css\""));
+        assert!(html.contains("src=\"assets/htmx.min.js\""));
+        assert!(html.contains("href=\"assets/panel.css\""));
         assert!(html.contains("content=\"nonce123\""));
         assert!(html.contains("lang=\"ru\""));
         // никаких внешних ресурсов: панель работает без CDN
@@ -651,6 +651,22 @@ mod tests {
             "внешняя ссылка в разметке: {html}"
         );
         assert!(!html.contains("<script src=\"//"));
+    }
+
+    /// Ссылки только относительные: панель живёт и на loopback-руте, и под
+    /// префиксом nginx (`/ctl-xxxx/`). Абсолютный путь под префиксом даёт 404.
+    #[test]
+    fn page_uses_relative_urls_only() {
+        let html = page("n", 2);
+        for forbidden in ["href=\"/", "src=\"/", "hx-get=\"/", "action=\"/"] {
+            assert!(
+                !html.contains(forbidden),
+                "абсолютный путь в странице: {forbidden}"
+            );
+        }
+        let frag = channels(&status_for("rel", Some("se-xhttp"), true), None);
+        assert!(!frag.contains("action=\"/"), "абсолютный путь во фрагменте");
+        assert!(frag.contains("action=\"action/force\""));
     }
 
     #[test]

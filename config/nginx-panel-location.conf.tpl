@@ -20,8 +20,16 @@
 #
 # 2) Внутрь существующего server-блока vhost (127.0.0.1:8443):
 
+# визит без слэша: относительный редирект (без absolute_redirect off nginx
+# подставит порт сокета — 8443 — и ссылка okaжется битой)
+location = /PANEL_PREFIX {
+    absolute_redirect off;
+    return 301 /PANEL_PREFIX/;
+}
+
 location ^~ /PANEL_PREFIX/ {
     # Секретный префикс + базовая аутентификация: перебор путей бесполезен.
+    # Внутри страницы все ссылки относительные — панель работает под префиксом.
     limit_req zone=vpn_chain_panel burst=5 nodelay;
 
     auth_basic           "vpn-chain";
