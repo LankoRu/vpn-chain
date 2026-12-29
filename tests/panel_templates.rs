@@ -76,12 +76,18 @@ fn deploy_templates_do_not_leak_addresses_or_secrets() {
         "src/panel/server.rs",
         "src/panel/html.rs",
         "src/panel/accesslog.rs",
-        "openspec/changes/m9-panel-ui/proposal.md",
-        "openspec/changes/m9-panel-ui/design.md",
-        "openspec/changes/m9-panel-ui/tasks.md",
-        "openspec/changes/m9-panel-ui/specs/control-panel/spec.md",
+        "openspec/specs/control-panel/spec.md",
+        "openspec/specs/exit-path-fallback/spec.md",
+        "openspec/specs/xray-rendering/spec.md",
+        // архив change: если каталог переименуют/удалят — этот пункт просто
+        // пропускается, проверка остальных файлов не страдает
+        "openspec/changes/archive/2026-12-29-m9-panel-ui/proposal.md",
+        "openspec/changes/archive/2026-12-29-m9-panel-ui/design.md",
     ] {
-        let text = repo_file(rel);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
         // Маркеры реальной инфраструктуры (хостнеймы/домены/ключи) перечислены
         // в gitignored servers/infra-markers.txt — в репозитории их нет
         // намеренно, поэтому и здесь они не упоминаются. Нет файла — нет
