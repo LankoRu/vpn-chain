@@ -781,7 +781,7 @@ fn cmd_recover(
 fn cmd_fallback(state_path: &Path, command: FallbackCommand) -> Result<()> {
     use crate::fallback::{
         parse_probe_interval, write_snapshot, FallbackConfig, FallbackController,
-        SocksHttpGetProbe, XrayBalancerOverride, RECONCILE_EVERY_TICKS,
+        SocksHttpGetProbe, XrayBalancerOverride,
     };
     let FallbackCommand::Run {
         once,
@@ -830,7 +830,7 @@ fn cmd_fallback(state_path: &Path, command: FallbackCommand) -> Result<()> {
                 eprintln!("fallback: {e}");
             }
         }
-        if controller.tick_count() % RECONCILE_EVERY_TICKS == 0 {
+        if controller.reconcile_due(std::time::Instant::now()) {
             controller.reassert(&mut override_api);
         }
         if once {

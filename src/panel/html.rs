@@ -3,7 +3,9 @@
 //! Все внешние строки (назначения из лога, теги, ошибки xray) экранируются —
 //! в access-логе может оказаться что угодно, вплоть до `<script>`.
 
-use crate::panel::accesslog::{format_hms, human_age, human_bytes, human_duration, ConnRow};
+use crate::panel::accesslog::{
+    format_clock, format_hms, human_age, human_bytes, human_duration, ConnRow,
+};
 use crate::panel::status::{ChannelRow, ExitRow, PanelStatus};
 use crate::state::ForceMode;
 
@@ -31,7 +33,10 @@ pub fn escape(value: &str) -> String {
 
 /// Каркас страницы: два самообновляющихся блока + подпись источника.
 pub fn page(nonce: &str, ttl_secs: u64) -> String {
+    // Каналы и онлайн — раз в ttl; список подключений — вдвое чаще: он обязан
+    // обновляться «на лету», а его дешёвый путь не трогает xray api.
     let interval = (ttl_secs.max(1) * 1000).to_string();
+    let fast = ((ttl_secs.max(1) * 1000) / 2).max(500).to_string();
     format!(
         r#"<!doctype html>
 <html lang="ru"><head>
@@ -43,7 +48,7 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 </head><body>
 <header><h1>vpn-chain</h1><span class="muted">русский вход · панель наблюдения</span></header>
 <section id="channels" hx-get="frag/channels" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
-<section id="conns" hx-get="frag/conns" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
+<section id="conns" hx-get="frag/conns" hx-trigger="every {fast}ms" hx-swap="innerHTML"></section>
 <section id="online" hx-get="frag/online" hx-trigger="every {interval}ms" hx-swap="innerHTML"></section>
 <noscript><p>Для автообновления нужен JS (htmx). Обновляйте страницу вручную.</p></noscript>
 </body></html>"#
@@ -247,12 +252,22 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
         );
         return out;
     }
-    out.push_str("<table><thead><tr><th>время</th><th>источник</th><th>прото</th><th>назначение</th><th>куда</th><th>пользователь</th><th>×</th></tr></thead><tbody>");
+    out.push_str("<table><thead><tr><th>обновлено</th><th>источник</th><th>прото</th><th>назначение</th><th>куда</th><th>пользователь</th><th>×</th></tr></thead><tbody>");
     for row in rows {
+        let age = human_age(snapshot.generated_at_ms, row.last_seen_ms);
+        // подсветка: строка жила меньше 10 с — видно, что список живой
+        let fresh = if snapshot.generated_at_ms.saturating_sub(row.last_seen_ms) < 10_000 {
+            " fresh"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "<tr class=\"{}\"><td>{}</td><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr class=\"{}{}\"><td title=\"первое соединение: {}\"><b>{}</b><span class=\"muted small\"> {}</span></td><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
             if row.accepted { "ok-row" } else { "dead-row" },
+            fresh,
             format_hms(row.first_seen_ms, snapshot.local_offset_secs),
+            format_clock(row.last_seen_ms, snapshot.local_offset_secs),
+            age,
             escape(&row.from),
             row.proto(),
             escape(&row.target_display()),
@@ -550,8 +565,15 @@ mod tests {
         // счётчик нераспознанных строк и путь источника
         assert!(html.contains("нераспознанных строк лога: 3"));
         assert!(html.contains("/tmp/vpn-chain-panel-test.log"));
-        // время в локальной зоне (+03:00 к 14:00:00)
-        assert!(html.contains("17:00:00"), "нет локального времени:\n{html}");
+        // время в локальной зоне, причём ПОСЛЕДНЯЯ активность, а не первая
+        assert!(
+            html.contains("<b>17:00:06</b>"),
+            "нет локального времени:\n{html}"
+        );
+        assert!(
+            html.contains("первое соединение: 2026-12-29 17:00:00"),
+            "нет первого времени"
+        );
     }
 
     #[test]
@@ -585,6 +607,35 @@ mod tests {
         let html = online(&status, &rows);
         assert!(html.contains("не отдаёт карту онлайн-сессий"), "{html}");
         assert!(html.contains("203.0.113.7"));
+    }
+
+    /// Подсветка свежих строк: список должен выглядеть живым, а не «вчерашним».
+    #[test]
+    fn conns_highlight_fresh_rows() {
+        let mut status = status_for("fresh", Some("se-xhttp"), true);
+        let base = 1_798_553_000_000;
+        status.generated_at_ms = base + 5_000;
+        let row = |port: u64, at: u64| crate::panel::accesslog::ConnRow {
+            first_seen_ms: at,
+            last_seen_ms: at,
+            count: 1,
+            from: format!("192.0.2.5:{port}"),
+            target: format!("tcp:h{port}.test:443"),
+            inbound: Some("reality-in".to_string()),
+            outbound: Some("se-reality".to_string()),
+            accepted: true,
+            email: None,
+        };
+        let rows = vec![row(1, base + 4_000), row(2, base - 60_000)];
+        let html = conns(&status, &rows, 0);
+        assert!(
+            html.contains("class=\"ok-row fresh\""),
+            "свежая строка не подсвечена"
+        );
+        assert!(html.contains(" 1 с<"), "нет возраста свежей строки: {html}");
+        assert!(html.contains(" 1 м<"), "нет возраста старой строки: {html}");
+        // старая строка — без подсветки
+        assert_eq!(html.matches("ok-row fresh").count(), 1);
     }
 
     /// Онлайн-блок группирует соединения по устройству (IP без порта).
@@ -635,8 +686,13 @@ mod tests {
     fn page_polls_fragments_and_loads_local_assets_only() {
         let html = page("nonce123", 2);
         assert!(html.contains("hx-get=\"frag/channels\""));
+        assert!(
+            html.contains("hx-get=\"frag/conns\" hx-trigger=\"every 1000ms\""),
+            "список должен опрашиваться чаще каналов: {html}"
+        );
         assert!(html.contains("hx-get=\"frag/conns\""));
-        assert!(html.contains("hx-trigger=\"every 2000ms\""));
+        assert!(html.contains("hx-trigger=\"every 2000ms\"")); // каналы
+        assert!(html.contains("hx-trigger=\"every 1000ms\"")); // подключения
         assert!(html.contains("src=\"assets/htmx.min.js\""));
         assert!(html.contains("href=\"assets/panel.css\""));
         assert!(html.contains("content=\"nonce123\""));

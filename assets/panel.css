@@ -72,3 +72,7 @@ button {
 }
 button:hover:not(:disabled) { border-color: var(--ok); }
 button:disabled { opacity: 0.45; cursor: default; }
+
+/* свежее соединение в бегущем списке */
+tr.fresh td { background: color-mix(in srgb, var(--ok) 10%, transparent); }
+tr.fresh td:first-child { border-left: 2px solid var(--ok); }

@@ -194,6 +194,31 @@ pub struct PanelStatus {
 }
 
 impl PanelStatus {
+    /// Минимальный снимок для тестов HTTP- и кэш-логики.
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            generated_at_ms: 0,
+            local_offset_secs: 0,
+            exits: Vec::new(),
+            global: None,
+            events: Vec::new(),
+            snapshot_age_secs: None,
+            snapshot_error: None,
+            access: AccessLogFacts {
+                path: PathBuf::from("/var/log/vpn-chain/access.log"),
+                exists: false,
+                size_bytes: 0,
+                enabled: true,
+            },
+            online: Vec::new(),
+            xray_uptime_secs: None,
+            xray_reachable: false,
+            api_errors: Vec::new(),
+            panel: Panel::default(),
+        }
+    }
+
     /// Снимок контроллера устарел (или его нет) — статусы путей недостоверны.
     pub fn snapshot_stale(&self) -> bool {
         match self.snapshot_age_secs {

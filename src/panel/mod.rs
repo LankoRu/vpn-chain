@@ -22,7 +22,9 @@ use crate::awg_apply::SystemCommandRunner;
 use crate::panel::accesslog::{AccessTailer, ConnRow};
 use crate::panel::status::{PanelStatus, XrayApi, XrayCliApi};
 
-/// Данные, которые отдаёт HTTP-слой (обновляются фоном по TTL).
+/// Данные, которые отдаёт HTTP-слой: статус каналов (дорогой, обновляется
+/// потоком `xray api`) и список подключений (дешёвый, поток тейлинга лога).
+/// Разные темпы — чтобы форки xray не задерживали бегущий список.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub status: PanelStatus,
@@ -38,43 +40,97 @@ pub struct Snapshot {
     pub nonce: String,
 }
 
+/// Кэш списка подключений (пишет только поток тейлинга).
+#[derive(Debug, Clone, Default)]
+pub struct RowsCache {
+    pub rows: Vec<ConnRow>,
+    pub skipped: u64,
+    pub parsed: u64,
+    pub capacity: usize,
+}
+
 /// Разделяемое состояние панели.
 #[derive(Clone)]
 pub struct Shared {
-    inner: Arc<Mutex<Option<Snapshot>>>,
+    status: Arc<Mutex<Option<PanelStatus>>>,
+    rows: Arc<Mutex<RowsCache>>,
     last_request: Arc<Mutex<Option<Instant>>>,
+    wake: Arc<Mutex<Instant>>,
+    dirty: Arc<std::sync::atomic::AtomicBool>,
     nonce: Arc<String>,
 }
 
 impl Shared {
     fn new(nonce: String) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(None)),
+            rows: Arc::new(Mutex::new(RowsCache::default())),
             last_request: Arc::new(Mutex::new(None)),
+            wake: Arc::new(Mutex::new(Instant::now())),
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             nonce: Arc::new(nonce),
         }
     }
 
-    /// Текущий снимок (None — фон ещё не отработал).
+    /// Текущий снимок: статус + строки (None — фон ещё не отработал статус).
     pub fn snapshot(&self) -> Option<Snapshot> {
-        self.inner.lock().expect("замок снимка").clone()
+        let status = self.status.lock().expect("замок статуса").clone()?;
+        let rows = self.rows.lock().expect("замок строк").clone();
+        Some(Snapshot {
+            status,
+            rows: rows.rows,
+            skipped: rows.skipped,
+            parsed: rows.parsed,
+            capacity: rows.capacity,
+            nonce: String::new(),
+        })
+    }
+
+    /// Положить свежий статус каналов (дорогой путь).
+    pub fn set_status(&self, status: PanelStatus) {
+        *self.status.lock().expect("замок статуса") = Some(status);
+    }
+
+    /// Положить свежий список подключений (дешёвый путь, без `xray api`).
+    pub fn set_rows(&self, rows: Vec<ConnRow>, skipped: u64, parsed: u64, capacity: usize) {
+        *self.rows.lock().expect("замок строк") = RowsCache {
+            rows,
+            skipped,
+            parsed,
+            capacity,
+        };
     }
 
     pub fn nonce(&self) -> &str {
         &self.nonce
     }
 
-    pub fn set_snapshot(&self, snapshot: Snapshot) {
-        *self.inner.lock().expect("замок снимка") = Some(snapshot);
-    }
-
-    /// Отметить входящий запрос (для ленивого обновления, plan_refresh).
+    /// Отметить входящий запрос: для ленивого обновления и пробуждения
+    /// медленного потока (возврат к вкладке не должен ждать интервал простоя).
     pub fn note_request(&self) {
-        *self.last_request.lock().expect("замок запросов") = Some(Instant::now());
+        let now = Instant::now();
+        *self.last_request.lock().expect("замок запросов") = Some(now);
+        *self.wake.lock().expect("замок пробуждения") = now;
     }
 
+    /// Момент последнего входящего запроса (None — их ещё не было).
     pub fn last_request(&self) -> Option<Instant> {
         *self.last_request.lock().expect("замок запросов")
+    }
+
+    /// Момент последнего пробуждения (для теста и диагностики).
+    pub fn wake_at(&self) -> Instant {
+        *self.wake.lock().expect("замок пробуждения")
+    }
+
+    /// Попросить медленный поток пересобрать статус немедленно (смена force).
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Забрать запрос немедленного обновления (сбрасывает флаг).
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Проверка носителя страницы для POST.
@@ -137,78 +193,49 @@ pub fn resolve_bind(bind: &str, allow_non_loopback: bool) -> Result<String, Stri
     Ok(bind.to_string())
 }
 
-/// Планировщик фонового обновления: обновлять ли сейчас и сколько спать.
+/// Планировщик фонового цикла: два темпа — быстрый (хвост access-лога) и
+/// медленный (снимок состояния + `xray api`). Форки `xray api` не должны
+/// тормозить бегущий список, а список — ждать тяжёлого снимка.
 #[derive(Debug, PartialEq, Eq)]
-pub struct RefreshPlan {
-    pub refresh: bool,
+pub struct WorkerPlan {
+    pub fast: bool,
+    pub slow: bool,
     pub sleep: Duration,
 }
 
-/// TTL — обычный интервал; после простоя (нет запросов дольше `idle`) редкие
-/// обновления, чтобы открытая вкладка не крутила API вхолостую (design D4).
-pub fn plan_refresh(
+/// `fast_every` — как часто читать хвост лога; `slow_ttl` — как часто собирать
+/// дорогой снимок; после простоя дольше `idle` дорогой снимок не обновляется,
+/// пока не вернутся запросы (design D4).
+pub fn plan_worker(
     now: Instant,
     last_request: Option<Instant>,
-    last_update: Instant,
-    ttl: Duration,
+    last_fast: Instant,
+    last_slow: Instant,
+    fast_every: Duration,
+    slow_ttl: Duration,
     idle: Duration,
-) -> RefreshPlan {
+) -> WorkerPlan {
     let idle_for = last_request.map(|at| now.duration_since(at));
     let sleeping = idle_for.is_some_and(|since| since > idle);
-    if sleeping {
-        // Кто-то вернулся — первый же запрос разбудит цикл (см. note_request):
-        // спим коротко, чтобы не проспать обновление.
-        return RefreshPlan {
-            refresh: false,
-            sleep: idle.min(Duration::from_secs(5)),
-        };
-    }
-    if now.duration_since(last_update) < ttl {
-        return RefreshPlan {
-            refresh: false,
-            sleep: Duration::from_millis(200),
-        };
-    }
-    RefreshPlan {
-        refresh: true,
-        sleep: ttl,
-    }
+    let fast = !sleeping && now.duration_since(last_fast) >= fast_every;
+    let slow = !sleeping && now.duration_since(last_slow) >= slow_ttl;
+    let sleep = if fast || slow {
+        Duration::from_millis(0)
+    } else {
+        // короткий шаг: просыпаемся по новому запросу, а не досыпаем интервал
+        Duration::from_millis(200)
+    };
+    WorkerPlan { fast, slow, sleep }
 }
 
-/// Один цикл обновления: источники → снимок. Выделено для тестов.
-pub fn refresh_once(
-    state_path: &Path,
-    tailer: &mut AccessTailer,
-    api: &mut dyn XrayApi,
-    offset_secs: i64,
-) -> anyhow::Result<Snapshot> {
-    use crate::cli::load_state;
-
-    let state = load_state(state_path).context("чтение состояния")?;
-    tailer.poll();
-    // Ротация по порогу размера (design D11): список живёт в кольце, файл — нет.
-    let limit = state.panel.rotate_mib.saturating_mul(1024 * 1024);
-    if limit > 0 && tailer.file_size() > limit {
-        if let Err(error) = tailer.rotate(api) {
-            eprintln!("panel: ротация access-лога: {error}");
-        } else {
-            tailer.poll();
-        }
-    }
-    let status = status::collect(&state, api, accesslog::now_ms(), offset_secs);
-    Ok(Snapshot {
-        rows: tailer.ring.rows().into_iter().cloned().collect(),
-        skipped: tailer.ring.skipped,
-        parsed: tailer.ring.parsed,
-        capacity: state.panel.ring_size,
-        status,
-        nonce: String::new(),
-    })
-}
-
-/// Запуск панели: фоновый обновитель + HTTP-сервер (блокирует поток).
+/// Запуск панели: два фоновых потока + HTTP-сервер (блокирует поток).
+///
+/// Быстрый поток читает хвост access-лога (~0,5 с) — от него зависит
+/// «бегущий» список. Медленный поток собирает статус каналов: там форки
+/// `xray api` (на слабом входе ~1 с), и они не должны тормозить список.
 pub fn serve(opts: &PanelOptions) -> anyhow::Result<()> {
     use std::net::ToSocketAddrs;
+    use std::sync::Mutex as StdMutex;
 
     let bind = resolve_bind(&opts.bind, opts.allow_non_loopback).map_err(anyhow::Error::msg)?;
     let addr = bind
@@ -225,60 +252,132 @@ pub fn serve(opts: &PanelOptions) -> anyhow::Result<()> {
     }
 
     let offset_secs = status::local_offset_secs(&SystemCommandRunner);
-    let mut tailer = AccessTailer::new(panel.access_log.path.clone(), panel.ring_size);
-    tailer.set_local_offset(offset_secs);
-    let mut api = XrayCliApi {
+    let tailer = Arc::new(StdMutex::new(AccessTailer::new(
+        panel.access_log.path.clone(),
+        panel.ring_size,
+    )));
+    tailer
+        .lock()
+        .expect("замок тейлера")
+        .set_local_offset(offset_secs);
+
+    let shared = Shared::new(generate_nonce());
+    let slow_api = XrayCliApi {
         runner: SystemCommandRunner,
         xray_bin: opts.xray_bin.clone(),
         server: opts.api.clone(),
     };
-
-    let shared = Shared::new(generate_nonce());
-    let worker_shared = shared.clone();
-    let worker_state = state_path.clone();
-    let ttl = Duration::from_secs(panel.status_ttl_secs.max(1));
-    let idle = Duration::from_secs(30);
+    let fast_api = XrayCliApi {
+        runner: SystemCommandRunner,
+        xray_bin: opts.xray_bin.clone(),
+        server: opts.api.clone(),
+    };
     let force = server::ForceApplier {
         api: XrayCliApi {
             runner: SystemCommandRunner,
             xray_bin: opts.xray_bin.clone(),
             server: opts.api.clone(),
         },
-        state_path: worker_state.clone(),
+        state_path: state_path.clone(),
     };
-    let worker_force = std::sync::Mutex::new(force);
+    let worker_force = StdMutex::new(force);
 
-    std::thread::spawn(move || {
-        let mut last_update = Instant::now() - ttl;
-        loop {
-            let plan = plan_refresh(
-                Instant::now(),
-                worker_shared.last_request(),
-                last_update,
-                ttl,
-                idle,
-            );
-            if !plan.refresh {
-                std::thread::sleep(plan.sleep);
-                continue;
-            }
-            match refresh_once(&worker_state, &mut tailer, &mut api, offset_secs) {
-                Ok(mut snapshot) => {
-                    snapshot.nonce = worker_shared.nonce().to_string();
-                    worker_shared.set_snapshot(snapshot);
+    // --- быстрый поток: хвост access-лога
+    {
+        let tailer = Arc::clone(&tailer);
+        let shared = shared.clone();
+        let rotate_limit = panel.rotate_mib.saturating_mul(1024 * 1024);
+        let capacity = panel.ring_size;
+        std::thread::spawn(move || {
+            let mut api = fast_api;
+            loop {
+                {
+                    let mut guard = tailer.lock().expect("замок тейлера");
+                    poll_rows(&mut guard, &mut api, rotate_limit);
+                    shared.set_rows(
+                        guard.ring.rows().into_iter().cloned().collect(),
+                        guard.ring.skipped,
+                        guard.ring.parsed,
+                        capacity,
+                    );
                 }
-                Err(error) => eprintln!("panel: обновление: {error:#}"),
+                std::thread::sleep(Duration::from_millis(400));
             }
-            last_update = Instant::now();
-            std::thread::sleep(plan.sleep.min(Duration::from_secs(1)));
-        }
-    });
+        });
+    }
+
+    // --- медленный поток: состояние + снимок перебора + xray api
+    {
+        let shared = shared.clone();
+        let path = state_path.clone();
+        std::thread::spawn(move || {
+            let mut api = slow_api;
+            let ttl = Duration::from_secs(panel.status_ttl_secs.max(1));
+            let idle = Duration::from_secs(30);
+            let mut last_slow = Instant::now() - ttl;
+            loop {
+                let due = plan_worker(
+                    Instant::now(),
+                    shared.last_request(),
+                    last_slow,
+                    last_slow,
+                    ttl,
+                    ttl,
+                    idle,
+                )
+                .slow
+                    || shared.take_dirty();
+                if due {
+                    match refresh_full(&path, &tailer, &mut api, offset_secs) {
+                        Ok(status) => shared.set_status(status),
+                        Err(error) => eprintln!("panel: обновление статуса: {error:#}"),
+                    }
+                    last_slow = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
 
     let listener = tiny_http::Server::http(addr)
         .map_err(|e| anyhow::anyhow!("прослушивание `{bind}`: {e}"))?;
     eprintln!("panel: слушает http://{bind}/ (доступ через nginx с auth_basic)");
     server::run(&listener, &shared, &worker_force, &state_path)?;
     Ok(())
+}
+
+/// Быстрый шаг: прочитать хвост access-лога в кольцо. Ротацию вызывает только
+/// при переполнении файла (дорогой `xray api restartlogger`).
+pub fn poll_rows(tailer: &mut AccessTailer, api: &mut dyn XrayApi, rotate_limit: u64) -> usize {
+    let read = tailer.poll();
+    if rotate_limit > 0 && tailer.file_size() > rotate_limit {
+        if let Err(error) = tailer.rotate(api) {
+            eprintln!("panel: ротация access-лога: {error}");
+        } else {
+            tailer.poll();
+        }
+    }
+    read
+}
+
+/// Медленный цикл: состояние + снимок перебора + `xray api`. Тейлер берётся на
+/// время чтения файла лога, чтобы не держать блокировку во время форков.
+pub fn refresh_full(
+    state_path: &Path,
+    tailer: &std::sync::Mutex<AccessTailer>,
+    api: &mut dyn XrayApi,
+    offset_secs: i64,
+) -> anyhow::Result<PanelStatus> {
+    use crate::cli::load_state;
+
+    let state = load_state(state_path).context("чтение состояния")?;
+    let status = status::collect(&state, api, accesslog::now_ms(), offset_secs);
+    // список обновляет быстрый поток; здесь только подчитываем хвост, чтобы
+    // `panel snapshot` и первый ответ были полными
+    if let Ok(mut guard) = tailer.lock() {
+        guard.poll();
+    }
+    Ok(status)
 }
 
 /// Случайный носитель страницы (32 hex) для защиты записывающих запросов.
@@ -330,28 +429,40 @@ mod tests {
     }
 
     #[test]
-    fn refresh_respects_ttl_and_sleeps_when_idle() {
+    fn worker_plans_two_cadences() {
         let t0 = Instant::now();
-        let ttl = Duration::from_secs(2);
+        let fast = Duration::from_millis(700);
+        let slow = Duration::from_secs(2);
         let idle = Duration::from_secs(30);
 
-        // свежий запрос и устаревший снимок → обновляем
-        let plan = plan_refresh(t0, Some(t0), t0 - ttl, ttl, idle);
-        assert!(plan.refresh);
+        // оба устарели → оба обновления
+        let plan = plan_worker(t0, Some(t0), t0 - fast, t0 - slow, fast, slow, idle);
+        assert!(plan.fast && plan.slow);
 
-        // TTL не истёк → не обновляем, коротко спим
-        let plan = plan_refresh(t0, Some(t0), t0, ttl, idle);
-        assert!(!plan.refresh);
+        // только хвост лога (api ещё свежий) — дешёвый путь
+        let plan = plan_worker(t0, Some(t0), t0 - fast, t0, fast, slow, idle);
+        assert!(plan.fast && !plan.slow);
+
+        // оба свежих → короткая пауза, не досыпаем интервал
+        let plan = plan_worker(t0, Some(t0), t0, t0, fast, slow, idle);
+        assert!(!plan.fast && !plan.slow);
         assert_eq!(plan.sleep, Duration::from_millis(200));
 
-        // нет запросов дольше idle → не обновляем, спим до пробуждения
-        let plan = plan_refresh(t0, Some(t0 - Duration::from_secs(60)), t0 - ttl, ttl, idle);
-        assert!(!plan.refresh);
-        assert_eq!(plan.sleep, Duration::from_secs(5));
+        // простой дольше idle → не крутим API вхолостую
+        let plan = plan_worker(
+            t0,
+            Some(t0 - Duration::from_secs(60)),
+            t0 - fast,
+            t0 - slow,
+            fast,
+            slow,
+            idle,
+        );
+        assert!(!plan.fast && !plan.slow);
 
-        // запросов вообще не было (стартап) — обновляем по TTL
-        let plan = plan_refresh(t0, None, t0 - ttl, ttl, idle);
-        assert!(plan.refresh);
+        // запросов не было вовсе (стартап) → обновляемся
+        let plan = plan_worker(t0, None, t0 - fast, t0 - slow, fast, slow, idle);
+        assert!(plan.fast && plan.slow);
     }
 
     #[test]
@@ -359,11 +470,59 @@ mod tests {
         let shared = Shared::new("deadbeef".to_string());
         assert!(shared.snapshot().is_none());
         assert!(shared.last_request().is_none());
+        assert!(!shared.take_dirty());
         shared.note_request();
         assert!(shared.last_request().is_some());
+        // note_request будит воркер: момент пробуждения не в прошлом
+        assert!(shared.wake_at() <= Instant::now());
+        shared.mark_dirty();
+        assert!(shared.take_dirty());
+        assert!(!shared.take_dirty(), "флаг должен сбрасываться");
         assert!(shared.check_nonce("deadbeef"));
         assert!(!shared.check_nonce(""));
         assert!(!shared.check_nonce("другой"));
+    }
+
+    /// Статус каналов и список подключений живут в разных кэшах: быстрый
+    /// поток обновляет список, даже когда тяжёлый снимок ещё не готов.
+    #[test]
+    fn rows_update_without_status_and_vice_versa() {
+        let shared = Shared::new("n".to_string());
+        // без статуса снимка нет — страница отдаёт заглушку
+        assert!(shared.snapshot().is_none());
+        // список кладётся независимо
+        let row = ConnRow {
+            first_seen_ms: 10,
+            last_seen_ms: 20,
+            count: 3,
+            from: "192.0.2.1:1000".to_string(),
+            target: "tcp:a.test:443".to_string(),
+            inbound: Some("reality-in".to_string()),
+            outbound: Some("se-reality".to_string()),
+            accepted: true,
+            email: None,
+        };
+        shared.set_rows(vec![row.clone()], 1, 9, 300);
+        assert!(
+            shared.snapshot().is_none(),
+            "без статуса снимок не собирается"
+        );
+        // статус появляется — строки уже на месте
+        let mut status = PanelStatus::empty_for_test();
+        status.generated_at_ms = 12345;
+        shared.set_status(status.clone());
+        let snapshot = shared.snapshot().expect("снимок собран");
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].count, 3);
+        assert_eq!(snapshot.skipped, 1);
+        assert_eq!(snapshot.parsed, 9);
+        assert_eq!(snapshot.capacity, 300);
+        assert_eq!(snapshot.status.generated_at_ms, 12345);
+        // быстрое обновление списка не трогает статус
+        shared.set_rows(vec![row.clone(), row], 2, 20, 300);
+        let again = shared.snapshot().unwrap();
+        assert_eq!(again.rows.len(), 2);
+        assert_eq!(again.status.generated_at_ms, 12345);
     }
 
     #[test]

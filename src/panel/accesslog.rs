@@ -571,7 +571,14 @@ pub fn source_host(from: &str) -> &str {
     }
 }
 
-/// Метка времени `HH:MM:SS` из epoch-мс с учётом смещения зоны.
+/// Время суток `HH:MM:SS` из epoch-мс с учётом смещения зоны (для таблицы).
+pub fn format_clock(ms: u64, offset_secs: i64) -> String {
+    let secs = (ms as i64) / 1000 + offset_secs;
+    let rem = secs.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// Метка времени `YYYY-MM-DD HH:MM:SS` из epoch-мс с учётом смещения зоны.
 pub fn format_hms(ms: u64, offset_secs: i64) -> String {
     let secs = (ms as i64) / 1000 + offset_secs;
     let days = secs.div_euclid(86_400);

@@ -16,7 +16,10 @@
 #
 # 1) В блок http (один раз), например в /etc/nginx/conf.d/vpn-chain-panel.conf:
 #
-#    limit_req_zone $binary_remote_addr zone=vpn_chain_panel:1m rate=30r/m;   # единицы: r/s или r/m (r/min nginx отвергает)
+#    limit_req_zone $binary_remote_addr zone=vpn_chain_panel:1m rate=180r/m;
+# 180r/m ≈ 3 r/s: страница сама опрашивает панель ~1.5 r/s (список раз в 1 с,
+# каналы и онлайн раз в 2 с). Меньше — панель начнёт отвечать 503 на штатной
+# работе. Единицы только r/s и r/m (r/min nginx отвергает).
 #
 # 2) Внутрь существующего server-блока vhost (127.0.0.1:8443):
 

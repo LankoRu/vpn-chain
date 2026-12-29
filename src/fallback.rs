@@ -27,8 +27,14 @@ use crate::state::{force_kind, ForceMode, PathKind, State};
 pub const DEFAULT_DEAD_AFTER: u32 = 3;
 pub const DEFAULT_ALIVE_AFTER: u32 = 2;
 pub const DEFAULT_SWITCH_BACKOFF: Duration = Duration::from_secs(90);
-/// Через сколько тиков повторно выставить override (после рестарта xray они теряются).
+/// Через сколько тиков повторно выставить override (путь на случай очень
+/// редких проб; основной механизм — `RECONCILE_AFTER` по времени).
 pub const RECONCILE_EVERY_TICKS: u64 = 10;
+
+/// Как часто заново выставить текущие override: после рестарта xray или
+/// внешнего `xray api bo -r` выбор теряется, и время (а не число тиков)
+/// задаёт, за сколько он вернётся.
+pub const RECONCILE_AFTER: Duration = Duration::from_secs(60);
 
 /// Событие переключения для лога.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +310,8 @@ pub struct FallbackController {
     ticks: u64,
     /// Кольцо последних переключений с wall-clock отметкой (для снимка).
     events: VecDeque<EventRecord>,
+    /// Когда последний раз заново выставляли override.
+    last_reconcile: Instant,
 }
 
 /// Параметры порогов контроллера.
@@ -387,6 +395,7 @@ impl FallbackController {
             config,
             ticks: 0,
             events: VecDeque::new(),
+            last_reconcile: Instant::now(),
         })
     }
 
@@ -519,6 +528,17 @@ impl FallbackController {
         });
         rt.current = target;
         rt.last_switch = Some(now);
+    }
+
+    /// Пора ли заново выставлять override (по времени, а не по тикам: иначе
+    /// потеря выбора после рестарта xray или внешнего `api bo -r` ждала бы
+    /// `RECONCILE_EVERY_TICKS × probes.interval`).
+    pub fn reconcile_due(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.last_reconcile) >= RECONCILE_AFTER {
+            self.last_reconcile = now;
+            return true;
+        }
+        false
     }
 
     /// Повторно выставить текущие override (после рестарта xray они теряются).
@@ -659,6 +679,12 @@ impl FallbackController {
             p.allowed = force_allows(force, src.kind);
         }
         Ok(())
+    }
+
+    /// Тест-хук: сдвинуть время последней сверки override.
+    #[cfg(test)]
+    pub fn set_last_reconcile(&mut self, at: Instant) {
+        self.last_reconcile = at;
     }
 
     /// Тест-хук: подставить время последнего переключения конкретного balancer'а.
@@ -1052,6 +1078,25 @@ mod tests {
         }
         assert_eq!(c.global.current, None);
         assert!(api.calls.contains(&"remove bal-auto".to_string()));
+    }
+
+    #[test]
+    fn reconcile_is_time_based_not_tick_based() {
+        let mut c = controller();
+        let probe = MockProbe::default();
+        let mut api = MockApi::default();
+        c.tick(&probe, &mut api);
+        // сразу после старта сверка не нужна
+        assert!(!c.reconcile_due(Instant::now()));
+        // прошла минута — пора (выбор после рестарта xray вернётся за 60 с,
+        // а не за 10 интервалов проб)
+        c.set_last_reconcile(Instant::now() - RECONCILE_AFTER);
+        assert!(c.reconcile_due(Instant::now()));
+        // слот израсходован
+        assert!(!c.reconcile_due(Instant::now()));
+        api.calls.clear();
+        c.reassert(&mut api);
+        assert!(api.calls.contains(&"set bal-se se-reality".to_string()));
     }
 
     #[test]

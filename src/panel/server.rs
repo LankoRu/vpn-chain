@@ -176,6 +176,8 @@ fn route_inner<A: XrayApi>(
             let mut guard = applier.lock().expect("замок force");
             match guard.apply(exit, force) {
                 Ok(()) => {
+                    // пусть воркер пересоберёт снимок сразу, без ожидания TTL
+                    shared.mark_dirty();
                     // Обновлённый блок выхода — сразу, без ожидания TTL.
                     match shared.snapshot() {
                         Some(snapshot) => {
