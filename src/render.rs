@@ -469,9 +469,12 @@ fn routing_rules(
     rules.push(json!({"type": "field", "ip": ["geoip:private"], "outboundTag": DIRECT_TAG}));
 
     // Строгие пины → balancer закреплённого выхода (без перехода на другие).
+    // ruleTag нужен для живых операций: `xray api rmrules <pin:…>` и сверка
+    // правил в `lsrules` (домены в состоянии уникальны — validate это держит).
     for pin in &state.pins {
         rules.push(json!({
             "type": "field",
+            "ruleTag": format!("pin:{}", pin.domain),
             "domain": [pin.domain],
             "balancerTag": exit_balancer_tag(&pin.exit),
         }));
@@ -1081,6 +1084,8 @@ mod tests {
         let config = rendered();
         let index = rule_index(&config, |r| has_str(&r["domain"], "pinned.example.org"));
         assert_eq!(rules(&config)[index]["balancerTag"], "bal-se");
+        // ruleTag: по нему пин снимается живьём (`xray api rmrules pin:…`)
+        assert_eq!(rules(&config)[index]["ruleTag"], "pin:pinned.example.org");
     }
 
     #[test]

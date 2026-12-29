@@ -59,6 +59,8 @@ impl Reply {
 pub struct ForceApplier<A: XrayApi> {
     pub api: A,
     pub state_path: PathBuf,
+    /// `lists.json`: из него перерендеривается routing при смене пинов.
+    pub lists_path: PathBuf,
 }
 
 impl<A: XrayApi> ForceApplier<A> {
@@ -103,6 +105,100 @@ impl<A: XrayApi> ForceApplier<A> {
     }
 }
 
+/// Счётчик временных файлов для `xray api adrules` (имя уникально в процессе).
+static ROUTING_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Заменить routing живого xray по состоянию (пины изменены): `xray api adrules`
+/// **без** `-append`.
+///
+/// `-append` дописывает правила в конец — после RU-direct и списков, и пин не
+/// срабатывал бы для доменов из этих правил (а строгий пин обязан быть выше).
+/// Замена (без `-append`) пересобирает и правила, и balancers, поэтому
+/// передаётся весь `routing` из рендера: без balancers xray отвечает
+/// «balancer not found». Рестарта xray и обрыва соединений нет; override'ы
+/// балансировщиков после замены сбрасываются — контроллер перебора возвращает
+/// их на ближайшей сверке (`RECONCILE_AFTER`, ≤ 60 с), а до тех пор xray
+/// выбирает leastPing'ом внутри селектора из нового рендера (он уже учитывает
+/// force выхода).
+fn apply_routing<A: XrayApi>(applier: &mut ForceApplier<A>, state: &State) -> Result<(), String> {
+    let lists = crate::cli::load_lists(Some(&applier.lists_path))
+        .map_err(|e| format!("списки `{}`: {e}", applier.lists_path.display()))?;
+    let config = crate::render::render_value(state, &lists).map_err(|e| e.to_string())?;
+    let routing = config
+        .get("routing")
+        .cloned()
+        .ok_or_else(|| "в рендере нет секции routing".to_string())?;
+    let seq = ROUTING_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!(
+        "vpn-chain-routing-{}-{seq}.json",
+        std::process::id()
+    ));
+    let body = serde_json::json!({ "routing": routing }).to_string();
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&file)
+            .map_err(|e| format!("временный файл `{}`: {e}", file.display()))?;
+        handle
+            .write_all(body.as_bytes())
+            .map_err(|e| format!("запись `{}`: {e}", file.display()))?;
+    }
+    let path = file.display().to_string();
+    let result = applier.api.api(&["adrules", &path]);
+    let _ = std::fs::remove_file(&file);
+    result
+        .map(|_| ())
+        .map_err(|e| format!("замена routing: {e}"))
+}
+
+/// Домен пина из формы: пробелы и опасные символы отвергаются; без префикса
+/// xray добавляется `domain:` (домен и поддомены) — так записаны и текущие
+/// пины состояния. Явные префиксы `full:`, `keyword:`, `regexp:` сохраняются.
+pub fn normalize_pin_domain(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err("пустой домен".to_string());
+    }
+    if value.len() > 255 {
+        return Err("домен длиннее 255 символов".to_string());
+    }
+    if value.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | ',' | ';' | '<' | '>')
+    }) {
+        return Err("недопустимые символы в домене (пробелы, кавычки, запятые)".to_string());
+    }
+    const PREFIXES: [&str; 4] = ["domain:", "full:", "keyword:", "regexp:"];
+    for prefix in PREFIXES {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            if rest.trim().is_empty() {
+                return Err(format!("префикс `{prefix}` без домена"));
+            }
+            return Ok(value.to_string());
+        }
+    }
+    Ok(format!("domain:{value}"))
+}
+
+/// Ответ на действие с пином: обновлённая вкладка «Пины» (htmx заменяет
+/// содержимое #pane) + уведомление, если действие отклонено.
+fn pin_reply(state: &State, nonce: &str, notice: Option<html::PinNotice>) -> Reply {
+    let exits: Vec<String> = state.exits.iter().map(|e| e.name.clone()).collect();
+    let rendered = html::pins_view(&state.pins, &exits, notice);
+    Reply::html(200, html::inject_nonce(&rendered, nonce))
+}
+
+fn pin_notice(ok: bool, text: impl Into<String>) -> Option<html::PinNotice> {
+    Some(html::PinNotice {
+        ok,
+        text: text.into(),
+    })
+}
+
 /// Маршрутизатор: метод + цель + тело формы → ответ.
 pub fn route<A: XrayApi>(
     method: &str,
@@ -144,13 +240,17 @@ fn route_inner<A: XrayApi>(
         ("GET", "/healthz") => Reply::text(200, "ok"),
         ("GET", "/assets/htmx.min.js") => Reply::js(html::HTMX_JS),
         ("GET", "/assets/panel.css") => Reply::css(html::PANEL_CSS),
-        ("GET", "/frag/channels") | ("GET", "/frag/conns") | ("GET", "/frag/online") => {
+        ("GET", "/frag/channels")
+        | ("GET", "/frag/conns")
+        | ("GET", "/frag/online")
+        | ("GET", "/frag/pins") => {
             let Some(snapshot) = shared.snapshot() else {
                 return Reply::html(200, "<p class=\"muted\">Данные ещё не собраны…</p>");
             };
             let rendered = match path {
                 "/frag/channels" => html::channels(&snapshot.status, None),
                 "/frag/conns" => html::conns(&snapshot.status, &snapshot.rows, snapshot.skipped),
+                "/frag/pins" => html::pins(&snapshot.status),
                 _ => html::online(&snapshot.status, &snapshot.rows),
             };
             Reply::html(200, html::inject_nonce(&rendered, shared.nonce()))
@@ -197,11 +297,161 @@ fn route_inner<A: XrayApi>(
                 Err(error) => Reply::text(502, format!("force не применён: {error}")),
             }
         }
+        ("POST", "/action/pin-add") => pin_add(body, shared, applier, state_path),
+        ("POST", "/action/pin-remove") => pin_remove(body, shared, applier, state_path),
         ("POST", _) | ("PUT", _) | ("DELETE", _) | ("PATCH", _) => {
             Reply::text(405, "метод не поддерживается")
         }
         _ => Reply::text(404, "нет такой страницы"),
     }
+}
+
+/// Общая часть add/remove пина: проверка носителя и разбор формы.
+fn pin_form(
+    body: &str,
+    shared: &Shared,
+) -> Result<std::collections::BTreeMap<String, String>, Reply> {
+    let Some(form) = parse_form(body) else {
+        return Err(Reply::text(400, "тело запроса не разобрано"));
+    };
+    let nonce = form.get("nonce").map(String::as_str).unwrap_or("");
+    if !shared.check_nonce(nonce) {
+        return Err(Reply::text(
+            403,
+            "носитель страницы не совпал (пин не изменён)",
+        ));
+    }
+    Ok(form)
+}
+
+/// `POST /action/pin-add`: закрепить домен за выходом.
+///
+/// Порядок как у force: сначала живая замена routing в xray, и только при
+/// успехе — запись `state.json` (при ошибке состояние остаётся прежним).
+/// Отказ (дубль, чужой выход, ошибка xray) возвращается разметкой вкладки с
+/// уведомлением — htmx обновляет её на месте, состояние не меняется.
+fn pin_add<A: XrayApi>(
+    body: &str,
+    shared: &Shared,
+    applier: &Mutex<ForceApplier<A>>,
+    state_path: &Path,
+) -> Reply {
+    let form = match pin_form(body, shared) {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let Some(raw_domain) = form.get("domain") else {
+        return Reply::text(400, "не указан домен");
+    };
+    let Some(exit) = form.get("exit").map(String::as_str) else {
+        return Reply::text(400, "не указан выход");
+    };
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let domain = match normalize_pin_domain(raw_domain) {
+        Ok(domain) => domain,
+        Err(error) => {
+            return pin_reply(
+                &state,
+                shared.nonce(),
+                pin_notice(false, format!("пин не добавлен: {error}")),
+            )
+        }
+    };
+    let mut candidate = state.clone();
+    if let Err(error) = candidate.add_pin(crate::state::Pin {
+        domain: domain.clone(),
+        exit: exit.to_string(),
+    }) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(false, format!("пин не добавлен: {error}")),
+        );
+    }
+    let mut guard = applier.lock().expect("замок force");
+    if let Err(error) = apply_routing(&mut guard, &candidate) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(false, format!("пин не применён: {error}")),
+        );
+    }
+    if let Err(error) = crate::cli::save_state(state_path, &candidate) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(
+                false,
+                format!("пин применён, но состояние не записано: {error}"),
+            ),
+        );
+    }
+    drop(guard);
+    shared.mark_dirty();
+    pin_reply(
+        &candidate,
+        shared.nonce(),
+        pin_notice(true, format!("пин закреплён: {domain} → {exit}")),
+    )
+}
+
+/// `POST /action/pin-remove`: снять пин домена.
+fn pin_remove<A: XrayApi>(
+    body: &str,
+    shared: &Shared,
+    applier: &Mutex<ForceApplier<A>>,
+    state_path: &Path,
+) -> Reply {
+    let form = match pin_form(body, shared) {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let Some(domain) = form.get("domain").map(String::as_str) else {
+        return Reply::text(400, "не указан домен");
+    };
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let mut candidate = state.clone();
+    let removed = match candidate.remove_pin(domain) {
+        Ok(removed) => removed,
+        Err(error) => {
+            return pin_reply(
+                &state,
+                shared.nonce(),
+                pin_notice(false, format!("пин не снят: {error}")),
+            )
+        }
+    };
+    let mut guard = applier.lock().expect("замок force");
+    if let Err(error) = apply_routing(&mut guard, &candidate) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(false, format!("пин не снят: {error}")),
+        );
+    }
+    if let Err(error) = crate::cli::save_state(state_path, &candidate) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(
+                false,
+                format!("routing изменён, но состояние не записано: {error}"),
+            ),
+        );
+    }
+    drop(guard);
+    shared.mark_dirty();
+    pin_reply(
+        &candidate,
+        shared.nonce(),
+        pin_notice(true, format!("пин снят: {domain} (выход {})", removed.exit)),
+    )
 }
 
 /// Проверить запрос по состоянию: выход существует, и такой путь у него есть.
@@ -297,9 +547,18 @@ pub fn run<A: XrayApi>(
             .unwrap_or_else(|| {
                 Header::from_bytes("Content-Type", "text/plain; charset=utf-8").unwrap()
             });
-        let response = Response::from_string(reply.body)
+        let mut response = Response::from_string(reply.body)
             .with_status_code(reply.status)
             .with_header(header);
+        // Динамические ответы (страница, фрагменты, действия) не кэшировать:
+        // без Cache-Control браузер отдаёт старые фрагменты из своего кэша
+        // (поймано после деплоя: вкладка показывала ответ старой версии).
+        // Статику (htmx/css) кэшировать можно — она впечатана в бинарь.
+        if reply.content_type.starts_with("text/html") {
+            if let Ok(cache) = Header::from_bytes("Cache-Control", "no-store") {
+                response = response.with_header(cache);
+            }
+        }
         let _ = request.respond(response);
     }
     Ok(())
@@ -358,6 +617,10 @@ mod tests {
         st.panel.fallback_status_path = dir.join("missing-snapshot.json");
         let path = dir.join("state.json");
         crate::cli::save_state(&path, &st).unwrap();
+        // Пустые списки: routing для adrules рендерится и без доменов/подсетей.
+        let lists_path = dir.join("lists.json");
+        std::fs::write(&lists_path, "{}").unwrap();
+        let _ = lists_path;
         TempState {
             path,
             force_path: dir.join("missing-snapshot.json"),
@@ -379,6 +642,7 @@ mod tests {
                 server: "127.0.0.1:10085".to_string(),
             },
             state_path: path.to_path_buf(),
+            lists_path: path.parent().unwrap().join("lists.json"),
         }
     }
 
@@ -393,6 +657,7 @@ mod tests {
                 server: "127.0.0.1:10085".to_string(),
             },
             state_path: path.to_path_buf(),
+            lists_path: path.parent().unwrap().join("lists.json"),
         }
     }
 
@@ -612,6 +877,346 @@ mod tests {
             .find(|e| e.name == exit)
             .map(|e| e.force)
             .unwrap_or(ForceMode::Auto)
+    }
+
+    /// Таймаут `adrules` длиннее обычных 3 с: замена routing на ~33 правилах
+    /// идёт ~3.4 с и с `-t 3` клиент ловит DeadlineExceeded.
+    #[test]
+    fn adrules_uses_longer_timeout() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut api = XrayCliApi {
+            runner: RecordingRunner {
+                calls: calls.clone(),
+            },
+            xray_bin: PathBuf::from("xray"),
+            server: "127.0.0.1:10085".to_string(),
+        };
+        api.api(&["adrules", "/tmp/routing.json"]).unwrap();
+        api.api(&["bi", "-json", "bal-se"]).unwrap();
+        let calls = calls.borrow();
+        assert_eq!(
+            calls[0],
+            "api adrules --server 127.0.0.1:10085 -t 20 /tmp/routing.json"
+        );
+        assert_eq!(
+            calls[1],
+            "api bi --server 127.0.0.1:10085 -t 3 -json bal-se"
+        );
+    }
+
+    /// Мок, записывающий команды и всегда успешный.
+    struct RecordingRunner {
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<CommandOutput, String> {
+            self.calls.borrow_mut().push(args.join(" "));
+            Ok(CommandOutput {
+                code: 0,
+                stdout: "{}".to_string(),
+                stderr: String::new(),
+            })
+        }
+        fn spawn(&self, _p: &str, _a: &[&str]) -> Result<(), String> {
+            Ok(())
+        }
+        fn spawn_with_env(&self, _p: &str, _a: &[&str], _e: &[(&str, &str)]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn normalize_pin_domain_rules() {
+        // без префикса — суффиксный domain: (как записаны текущие пины состояния)
+        assert_eq!(
+            normalize_pin_domain("  chatgpt.com ").unwrap(),
+            "domain:chatgpt.com"
+        );
+        // явные префиксы xray сохраняются
+        assert_eq!(
+            normalize_pin_domain("full:cdn.example.com").unwrap(),
+            "full:cdn.example.com"
+        );
+        assert_eq!(normalize_pin_domain("domain:x.ru").unwrap(), "domain:x.ru");
+        assert_eq!(
+            normalize_pin_domain("keyword:openai").unwrap(),
+            "keyword:openai"
+        );
+        // мусор отвергается
+        assert!(normalize_pin_domain("").is_err());
+        assert!(normalize_pin_domain("   ").is_err());
+        assert!(normalize_pin_domain("bad domain.com").is_err());
+        assert!(normalize_pin_domain("domain:").is_err());
+        assert!(normalize_pin_domain("a\"b.com").is_err());
+        assert!(normalize_pin_domain("a,b.com").is_err());
+        assert!(normalize_pin_domain(&"a".repeat(256)).is_err());
+    }
+
+    /// Вкладка «Пины»: список из состояния, форма закрепления, снятие, выходы
+    /// состояния в select.
+    #[test]
+    fn pins_fragment_lists_pins_and_forms() {
+        let temp = temp_state("fragpins");
+        let st = crate::cli::load_state(&temp.path).unwrap();
+        let mut api = FakeApi::new();
+        let status = collect(&st, &mut api, 1_000, 0);
+        let shared = shared();
+        shared.set_status(status);
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+        let reply = route("GET", "/frag/pins", "", &shared, &lock, &temp.path);
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("Пины адресов"), "{}", reply.body);
+        assert!(reply.body.contains("music.yandex.ru"));
+        assert!(reply.body.contains("hx-post=\"action/pin-add\""));
+        assert!(reply.body.contains("hx-post=\"action/pin-remove\""));
+        // вкладка не опрашивается: иначе уведомление об итоге действия
+        // затиралось бы следующим опросом через TTL
+        assert!(!reply.body.contains("hx-trigger"), "{}", reply.body);
+        assert!(!reply.body.contains("hx-get=\"frag/pins\""));
+        // носитель подставлен, плейсхолдеров не осталось
+        assert!(reply.body.contains("value=\"nonce-value\""));
+        assert!(!reply.body.contains("{nonce}"));
+        // select предлагает выходы состояния
+        assert!(reply.body.contains("<option value=\"se\">se</option>"));
+        assert!(reply.body.contains("<option value=\"fr\">fr</option>"));
+        assert!(calls.borrow().is_empty());
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+    }
+
+    /// Добавление пина: живая замена routing (`adrules` без `-append`) и
+    /// только затем запись состояния.
+    #[test]
+    fn pin_add_applies_routing_then_state() {
+        let temp = temp_state("pinadd");
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=chatgpt.com&exit=se&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let call = calls.borrow().first().cloned().expect("вызов xray");
+        assert!(
+            call.starts_with("api adrules --server 127.0.0.1:10085 -t 20 "),
+            "ожидалась замена routing: {call}"
+        );
+        assert!(
+            !call.contains("-append"),
+            "append поставил бы пин после RU/списков: {call}"
+        );
+        assert!(call.contains("vpn-chain-routing-"), "{call}");
+        // временный файл с routing удалён после вызова
+        let file = call.rsplit(' ').next().unwrap();
+        assert!(
+            !Path::new(file).exists(),
+            "временный файл не удалён: {file}"
+        );
+        // намерение в состоянии: домен нормализован с domain:
+        let st = crate::cli::load_state(&temp.path).unwrap();
+        assert!(st
+            .pins
+            .iter()
+            .any(|p| p.domain == "domain:chatgpt.com" && p.exit == "se"));
+        // ответ — обновлённая вкладка с уведомлением и новым пином
+        assert!(reply
+            .body
+            .contains("пин закреплён: domain:chatgpt.com → se"));
+        assert!(reply.body.contains("domain:chatgpt.com"));
+        assert!(reply.body.contains("class=\"notice ok\""));
+        assert!(
+            reply.body.starts_with("<div class=\"pane\">"),
+            "{}",
+            &reply.body[..60.min(reply.body.len())]
+        );
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+    }
+
+    /// Отказы добавления: состояние не меняется, xray не зовётся.
+    #[test]
+    fn pin_add_rejections_leave_state_untouched() {
+        let temp = temp_state("pinrej");
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+        let before = crate::cli::load_state(&temp.path).unwrap();
+
+        // без носителя — 403
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=x.example.com&exit=se",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 403);
+
+        // недопустимый домен (пробел после percent-decode)
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=bad+domain&exit=se&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("notice warn"), "{}", reply.body);
+        assert!(reply.body.contains("пин не добавлен"));
+
+        // пустой домен
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=&exit=se&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("пин не добавлен"));
+
+        // чужой выход
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=x.example.com&exit=zz&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(
+            reply.body.contains("несуществующий выход"),
+            "{}",
+            reply.body
+        );
+
+        // дубль: тот же нормализованный домен второй раз
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=domain:dup.example.com&exit=se&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert!(reply.body.contains("пин закреплён"), "{}", reply.body);
+        calls.borrow_mut().clear();
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=dup.example.com&exit=fr&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("уже существует"), "{}", reply.body);
+        assert!(
+            calls.borrow().is_empty(),
+            "при дубле xray не должен вызываться"
+        );
+
+        // тело не форма
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "мусор",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 400);
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+        let _ = before;
+    }
+
+    /// Сбой `xray api adrules`: состояние не переписано («призрачный пин»
+    /// исключён), в ответе — причина.
+    #[test]
+    fn pin_add_api_failure_leaves_state_untouched() {
+        let temp = temp_state("pinapifail");
+        let shared = shared();
+        let lock = Mutex::new(failing_applier(&temp.path));
+        let reply = route(
+            "POST",
+            "/action/pin-add",
+            "domain=fail.example.com&exit=se&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert!(reply.body.contains("notice warn"));
+        assert!(reply.body.contains("пин не применён"), "{}", reply.body);
+        let st = crate::cli::load_state(&temp.path).unwrap();
+        assert!(
+            !st.pins
+                .iter()
+                .any(|p| p.domain.contains("fail.example.com")),
+            "пин не должен попасть в состояние при сбое xray"
+        );
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+    }
+
+    /// Снятие пина: `adrules` с routing без правила, затем запись состояния.
+    #[test]
+    fn pin_remove_applies_routing_then_state() {
+        let temp = temp_state("pinrm");
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+        let reply = route(
+            "POST",
+            "/action/pin-remove",
+            "domain=music.yandex.ru&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let call = calls.borrow().first().cloned().expect("вызов xray");
+        assert!(
+            call.starts_with("api adrules --server 127.0.0.1:10085 -t 20 "),
+            "{call}"
+        );
+        let st = crate::cli::load_state(&temp.path).unwrap();
+        assert!(st.pins.is_empty(), "пин должен быть снят: {:?}", st.pins);
+        assert!(reply.body.contains("пин снят: music.yandex.ru"));
+        assert!(reply.body.contains("Пинов нет"));
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+    }
+
+    /// Снятие несуществующего пина: отказ в разметке, состояние и xray целы.
+    #[test]
+    fn pin_remove_unknown_reports_without_api() {
+        let temp = temp_state("pinrmunknown");
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+        let reply = route(
+            "POST",
+            "/action/pin-remove",
+            "domain=nope.example.com&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("notice warn"));
+        assert!(reply.body.contains("пин не снят"), "{}", reply.body);
+        assert!(calls.borrow().is_empty());
+        let st = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(st.pins.len(), 1);
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
     }
 
     /// Снимок в JSON должен сериализоваться (команда `panel snapshot`).

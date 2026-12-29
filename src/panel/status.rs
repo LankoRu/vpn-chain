@@ -26,6 +26,12 @@ use crate::state::{ForceMode, Panel, PathKind, State};
 
 /// Таймаут вызова `xray api`, сек.
 const API_TIMEOUT: &str = "3";
+/// Таймаут `xray api adrules`: замена routing на ~33 правилах идёт ~3.4 с на
+/// слабом входе (пересборка matcher'ов и балансировщиков). С дефолтными 3 с
+/// клиент получает DeadlineExceeded, хотя xray успевает применить правила уже
+/// после таймаута — тогда панель считает замену неудачной, а routing в xray
+/// фактически новый (проверено на v26.11.9).
+const ADRULES_TIMEOUT: &str = "20";
 
 /// Порт вызова `xray api …` (мок в тестах).
 pub trait XrayApi {
@@ -49,13 +55,18 @@ impl<R: CommandRunner> XrayApi for XrayCliApi<R> {
         let sub = args
             .first()
             .ok_or_else(|| "xray api: пустой вызов".to_string())?;
+        let timeout = if *sub == "adrules" {
+            ADRULES_TIMEOUT
+        } else {
+            API_TIMEOUT
+        };
         let mut argv: Vec<String> = vec![
             "api".to_string(),
             sub.to_string(),
             "--server".to_string(),
             self.server.clone(),
             "-t".into(),
-            API_TIMEOUT.into(),
+            timeout.into(),
         ];
         argv.extend(args[1..].iter().map(|a| a.to_string()));
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -191,6 +202,9 @@ pub struct PanelStatus {
     /// Ошибки отдельных вызовов API (не фатальные).
     pub api_errors: Vec<String>,
     pub panel: Panel,
+    /// Строгие пины из состояния (вкладка «Пины»: список и удаление).
+    #[serde(default)]
+    pub pins: Vec<crate::state::Pin>,
 }
 
 impl PanelStatus {
@@ -216,6 +230,7 @@ impl PanelStatus {
             xray_reachable: false,
             api_errors: Vec::new(),
             panel: Panel::default(),
+            pins: Vec::new(),
         }
     }
 
@@ -423,6 +438,7 @@ pub fn collect(
         xray_reachable,
         api_errors,
         panel,
+        pins: state.pins.clone(),
     }
 }
 

@@ -151,6 +151,9 @@ pub struct PanelOptions {
     pub api: String,
     /// Явное разрешение слушать непустой/не-loopback адрес.
     pub allow_non_loopback: bool,
+    /// Путь к `lists.json`: из него панель перерендеривает routing при
+    /// изменении пинов (живая замена через `xray api adrules`).
+    pub lists_path: PathBuf,
 }
 
 impl Default for PanelOptions {
@@ -161,6 +164,7 @@ impl Default for PanelOptions {
             xray_bin: PathBuf::from("xray"),
             api: "127.0.0.1:10085".to_string(),
             allow_non_loopback: false,
+            lists_path: PathBuf::from("/etc/vpn-chain/lists.json"),
         }
     }
 }
@@ -279,6 +283,7 @@ pub fn serve(opts: &PanelOptions) -> anyhow::Result<()> {
             server: opts.api.clone(),
         },
         state_path: state_path.clone(),
+        lists_path: opts.lists_path.clone(),
     };
     let worker_force = StdMutex::new(force);
 

@@ -33,9 +33,13 @@ pub fn escape(value: &str) -> String {
 
 /// Обёртка фрагмента: сама себя опрашивает htmx-ом, пока вкладка открыта.
 /// При переключении вкладки элемент заменяется, и его опрос прекращается.
+///
+/// `hx-swap="outerHTML"`: опрос заменяет сам элемент свежим фрагментом, а не
+/// его содержимое — иначе новый .pane вкладывался бы внутрь старого и опрос
+/// удваивался (поймано в браузере: два вложенных .pane после первого опроса).
 fn pane(path: &str, interval_ms: u64, inner: &str) -> String {
     format!(
-        "<div class=\"pane\" hx-get=\"{path}\" hx-trigger=\"every {interval_ms}ms\" hx-swap=\"innerHTML\">{inner}</div>"
+        "<div class=\"pane\" hx-get=\"{path}\" hx-trigger=\"every {interval_ms}ms\" hx-swap=\"outerHTML\">{inner}</div>"
     )
 }
 
@@ -59,6 +63,7 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 </header>
 <nav class="tabs" role="tablist">
   <button class="tab" role="tab" aria-selected="false" data-tab="channels" hx-get="frag/channels" hx-target="#pane" hx-swap="innerHTML">Выходы</button>
+  <button class="tab" role="tab" aria-selected="false" data-tab="pins" hx-get="frag/pins" hx-target="#pane" hx-swap="innerHTML">Пины</button>
   <button class="tab" role="tab" aria-selected="false" data-tab="conns" hx-get="frag/conns" hx-target="#pane" hx-swap="innerHTML">Подключения</button>
   <button class="tab" role="tab" aria-selected="false" data-tab="online" hx-get="frag/online" hx-target="#pane" hx-swap="innerHTML">Онлайн</button>
 </nav>
@@ -123,7 +128,11 @@ pub fn channels(snapshot: &PanelStatus, rows: Option<&ExitRow>) -> String {
 
 /// Интервал опроса каналов/онлайна по TTL из состояния, мс.
 fn ttl_ms(snapshot: &PanelStatus) -> u64 {
-    snapshot.panel.status_ttl_secs.max(1).saturating_mul(1000)
+    ttl_ms_secs(snapshot.panel.status_ttl_secs)
+}
+
+fn ttl_ms_secs(ttl_secs: u64) -> u64 {
+    ttl_secs.max(1).saturating_mul(1000)
 }
 
 fn status_pills(snapshot: &PanelStatus) -> String {
@@ -400,6 +409,108 @@ pub fn direction_label(snapshot: &PanelStatus, row: &ConnRow) -> String {
             format!("<span class=\"pill dir unknown\">{}</span>", escape(other))
         }
     }
+}
+
+/// Уведомление под заголовком вкладки «Пины» (итог действия add/remove).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinNotice {
+    /// true — действие применено, false — отклонено (причина в тексте).
+    pub ok: bool,
+    pub text: String,
+}
+
+/// Фрагмент «Пины» по снимку панели (периодический опрос вкладки).
+pub fn pins(snapshot: &PanelStatus) -> String {
+    let exits: Vec<String> = snapshot
+        .exits
+        .iter()
+        .filter_map(|row| row.exit.clone())
+        .collect();
+    pins_view(&snapshot.pins, &exits, None)
+}
+
+/// Вкладка «Пины»: список строгих пинов, форма закрепления и снятие.
+/// `exits` — имена выходов состояния (варианты выбора для формы).
+pub fn pins_view(
+    pins: &[crate::state::Pin],
+    exits: &[String],
+    notice: Option<PinNotice>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("<div class=\"card-title\"><h2>Пины адресов</h2>");
+    out.push_str(&format!(
+        "<span class=\"meta\">домен → выход · всего {} · трафик идёт только через закреплённый выход</span>",
+        pins.len()
+    ));
+    out.push_str("</div>");
+    if let Some(note) = &notice {
+        let class = if note.ok { "notice ok" } else { "notice warn" };
+        out.push_str(&format!(
+            "<p class=\"{class}\">{} {}</p>",
+            if note.ok { "✓" } else { "⚠" },
+            escape(&note.text)
+        ));
+    }
+    out.push_str(
+        "<p class=\"muted small\">Домен или суффикс: без префикса добавляется <code>domain:</code> \
+         (домен и поддомены). Явные префиксы xray — <code>full:</code>, <code>keyword:</code>, \
+         <code>regexp:</code> — сохраняются как есть. Пин применяется к правилам роутинга \
+         живьём (<code>xray api adrules</code>), без перезапуска xray.</p>",
+    );
+    // Форма закрепления нового домена за выходом.
+    out.push_str(
+        "<form class=\"pin-form\" method=\"post\" action=\"action/pin-add\" hx-post=\"action/pin-add\" \
+         hx-target=\"#pane\" hx-swap=\"innerHTML\">\
+         <input type=\"hidden\" name=\"nonce\" value=\"{nonce}\">\
+         <input type=\"text\" name=\"domain\" placeholder=\"domain:example.com\" required \
+         maxlength=\"255\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"домен\">\
+         <select name=\"exit\" aria-label=\"выход\">",
+    );
+    if exits.is_empty() {
+        out.push_str("<option value=\"\">выходов нет</option>");
+    }
+    for exit in exits {
+        out.push_str(&format!(
+            "<option value=\"{}\">{}</option>",
+            escape(exit),
+            escape(exit)
+        ));
+    }
+    out.push_str(
+        "</select><button type=\"submit\" class=\"btn primary\">Закрепить</button></form>",
+    );
+    if pins.is_empty() {
+        out.push_str("<p class=\"muted\">Пинов нет: ни один домен не закреплён за выходом.</p>");
+        return pane_static(&out);
+    }
+    out.push_str(
+        "<div class=\"scroll\"><table class=\"pins\"><thead><tr><th>домен</th><th>выход</th>\
+         <th class=\"num\">снять</th></tr></thead><tbody>",
+    );
+    for pin in pins {
+        out.push_str(&format!(
+            "<tr><td class=\"pin-domain\"><code>{}</code></td>\
+             <td><span class=\"chip\">{}</span></td>\
+             <td class=\"num\"><form method=\"post\" action=\"action/pin-remove\" \
+             hx-post=\"action/pin-remove\" hx-target=\"#pane\" hx-swap=\"innerHTML\">\
+             <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">\
+             <input type=\"hidden\" name=\"domain\" value=\"{}\">\
+             <button type=\"submit\" class=\"btn ghost danger\" title=\"Снять пин\">×</button>\
+             </form></td></tr>",
+            escape(&pin.domain),
+            escape(&pin.exit),
+            escape(&pin.domain),
+        ));
+    }
+    out.push_str("</tbody></table></div>");
+    pane_static(&out)
+}
+
+/// Обёртка неопрашиваемого фрагмента (вкладка «Пины»): пины меняются только
+/// действиями оператора, поэтому опрос не нужен — иначе он затирал бы
+/// уведомление об итоге действия через `status_ttl_secs` секунд.
+fn pane_static(inner: &str) -> String {
+    format!("<div class=\"pane\">{inner}</div>")
 }
 
 /// Фрагмент «Онлайн»: пользователи и их адреса.
@@ -776,8 +887,8 @@ mod tests {
     #[test]
     fn page_has_tabs_and_loads_local_assets_only() {
         let html = page("nonce123", 2);
-        // три вкладки, каждая тянет свой фрагмент в общую область #pane
-        for tab in ["channels", "conns", "online"] {
+        // вкладки, каждая тянет свой фрагмент в общую область #pane
+        for tab in ["channels", "pins", "conns", "online"] {
             assert_eq!(
                 html.matches(&format!("data-tab=\"{tab}\"")).count(),
                 1,
@@ -815,18 +926,97 @@ mod tests {
         let ch = channels(&status, None);
         assert!(
             ch.starts_with(
-                "<div class=\"pane\" hx-get=\"frag/channels\" hx-trigger=\"every 2000ms\""
+                "<div class=\"pane\" hx-get=\"frag/channels\" hx-trigger=\"every 2000ms\" hx-swap=\"outerHTML\""
             ),
             "каналы не опрашиваются: {ch:.200}"
         );
         let co = conns(&status, &rows, 0);
         assert!(
-            co.starts_with("<div class=\"pane\" hx-get=\"frag/conns\" hx-trigger=\"every 1000ms\""),
+            co.starts_with(
+                "<div class=\"pane\" hx-get=\"frag/conns\" hx-trigger=\"every 1000ms\" hx-swap=\"outerHTML\""
+            ),
             "список не опрашивается чаще каналов: {co:.200}"
         );
         let on = online(&status, &rows);
-        assert!(on
-            .starts_with("<div class=\"pane\" hx-get=\"frag/online\" hx-trigger=\"every 2000ms\""));
+        assert!(on.starts_with(
+            "<div class=\"pane\" hx-get=\"frag/online\" hx-trigger=\"every 2000ms\" hx-swap=\"outerHTML\""
+        ));
+        // outerHTML обязателен: с innerHTML новый .pane вкладывался бы в старый
+        // и опрос удваивался (проверено в браузере на живом входе).
+        for frag in [&ch, &co, &on] {
+            assert!(frag.contains("hx-swap=\"outerHTML\""));
+        }
+        // «Пины» не опрашиваются: пины меняются только действиями оператора,
+        // а опрос затирал бы уведомление об итоге действия через TTL.
+        let pi = pins(&status);
+        assert!(pi.starts_with("<div class=\"pane\">"), "{pi:.120}");
+        assert!(
+            !pi.contains("hx-trigger"),
+            "вкладка пинов не должна опрашиваться"
+        );
+        assert!(!pi.contains("hx-get=\"frag/pins\""));
+    }
+
+    /// Вкладка «Пины»: форма закрепления, список с удалением, уведомления,
+    /// экранирование значений из состояния.
+    #[test]
+    fn pins_view_renders_form_list_and_escapes() {
+        use crate::state::Pin;
+        let pins = vec![
+            Pin {
+                domain: "domain:chatgpt.com".to_string(),
+                exit: "se".to_string(),
+            },
+            Pin {
+                domain: "<script>alert(1)</script>".to_string(),
+                exit: "fr".to_string(),
+            },
+        ];
+        let exits = vec!["se".to_string(), "fr".to_string()];
+        let html = pins_view(
+            &pins,
+            &exits,
+            Some(PinNotice {
+                ok: true,
+                text: "пин закреплён".to_string(),
+            }),
+        );
+        assert!(html.contains("Пины адресов"));
+        assert!(html.contains("всего 2"));
+        // форма добавления: POST на action/pin-add, выбор выхода, носитель
+        assert!(html.contains("action=\"action/pin-add\""));
+        assert!(html.contains("hx-post=\"action/pin-add\""));
+        assert!(html.contains("hx-target=\"#pane\""));
+        assert!(html.contains("name=\"domain\""));
+        assert!(html.contains("<select name=\"exit\""));
+        assert!(html.contains("<option value=\"se\">se</option>"));
+        assert!(html.contains("<option value=\"fr\">fr</option>"));
+        assert!(html.contains("value=\"{nonce}\""));
+        // строка пина: домен, выход, форма снятия
+        assert!(html.contains("domain:chatgpt.com"));
+        assert!(html.contains("action=\"action/pin-remove\""));
+        assert!(html.contains("name=\"domain\" value=\"domain:chatgpt.com\""));
+        assert!(html.contains("class=\"notice ok\">✓ пин закреплён</p>"));
+        // враждебный домен не становится разметкой
+        assert!(!html.contains("<script>alert(1)</script>"), "{html}");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        // ошибка — жёлтое уведомление
+        let rejected = pins_view(
+            &pins,
+            &exits,
+            Some(PinNotice {
+                ok: false,
+                text: "пин не добавлен: дубль".to_string(),
+            }),
+        );
+        assert!(rejected.contains("class=\"notice warn\">⚠ пин не добавлен: дубль</p>"));
+        // пустой список
+        let empty = pins_view(&[], &exits, None);
+        assert!(empty.contains("Пинов нет"));
+        assert!(empty.starts_with("<div class=\"pane\">"));
+        // нет выходов — форма не предлагает пустой select
+        let no_exits = pins_view(&[], &[], None);
+        assert!(no_exits.contains("выходов нет"));
     }
 
     /// Ссылки только относительные: панель живёт и на loopback-руте, и под

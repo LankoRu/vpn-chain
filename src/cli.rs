@@ -275,6 +275,10 @@ pub enum PanelCommand {
         /// Разрешить слушать непубличный адрес (исключение, не для сервера).
         #[arg(long)]
         allow_non_loopback: bool,
+        /// Списки доменов/подсетей: нужны, чтобы перерендерить routing при
+        /// изменении пинов из панели (`xray api adrules`, без рестарта xray).
+        #[arg(long, default_value = "/etc/vpn-chain/lists.json")]
+        lists: PathBuf,
     },
     /// Напечатать снимок панели в JSON (скрипты, отладка, приёмка).
     Snapshot {
@@ -608,6 +612,7 @@ fn cmd_exit(state_path: &Path, command: ExitCommand) -> Result<()> {
                     server: "127.0.0.1:10085".to_string(),
                 },
                 state_path: state_path.to_path_buf(),
+                lists_path: std::path::PathBuf::from("/etc/vpn-chain/lists.json"),
             };
             applier
                 .apply(&name, ForceMode::from(force))
@@ -854,12 +859,14 @@ fn cmd_panel(state_path: &Path, command: PanelCommand) -> Result<()> {
             xray,
             api,
             allow_non_loopback,
+            lists,
         } => crate::panel::serve(&crate::panel::PanelOptions {
             state_path: state_path.to_path_buf(),
             bind,
             xray_bin: xray,
             api,
             allow_non_loopback,
+            lists_path: lists,
         }),
         PanelCommand::Snapshot { xray, api } => {
             let state = load_state(state_path)?;
