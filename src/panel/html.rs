@@ -56,10 +56,14 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 <title>vpn-chain — каналы и подключения</title>
 <link rel="stylesheet" href="assets/panel.css">
 <script src="assets/htmx.min.js"></script>
+<script>try{{var t=localStorage.getItem("vpn-chain-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}}catch(e){{}}</script>
 </head><body>
 <header class="top">
   <div class="brand"><span class="pulse" aria-hidden="true"></span><h1>vpn-chain</h1></div>
-  <div class="top-meta">русский вход · панель наблюдения</div>
+  <div class="top-right">
+    <div class="top-meta">русский вход · панель наблюдения</div>
+    <button id="theme-toggle" class="theme-btn" type="button" aria-label="Переключить тему" title="Переключить тему">☾</button>
+  </div>
 </header>
 <nav class="tabs" role="tablist">
   <button class="tab" role="tab" aria-selected="false" data-tab="channels" hx-get="frag/channels" hx-target="#pane" hx-swap="innerHTML">Выходы</button>
@@ -87,10 +91,53 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
       history.replaceState(null, "", "#" + b.dataset.tab);
     }});
   }});
+  // Тема: кнопка в шапке переключает светлую/тёмную и запоминает выбор
+  // (localStorage "vpn-chain-theme"); без выбора тема системная (color-scheme
+  // light dark). Shift+клик сбрасывает выбор — снова как в системе.
+  var themeBtn = document.getElementById("theme-toggle");
+  function systemDark() {{
+    return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }}
+  function effectiveTheme() {{
+    var t = document.documentElement.getAttribute("data-theme");
+    if (t === "light" || t === "dark") return t;
+    return systemDark() ? "dark" : "light";
+  }}
+  function paintTheme() {{
+    if (!themeBtn) return;
+    var t = effectiveTheme();
+    themeBtn.textContent = t === "dark" ? "☀" : "☾";
+    themeBtn.setAttribute("aria-label", t === "dark" ? "включить светлую тему" : "включить тёмную тему");
+    themeBtn.title = (t === "dark" ? "светлая тема" : "тёмная тема") + " · Shift+клик — как в системе";
+  }}
+  function storeTheme(value) {{
+    try {{
+      if (value) localStorage.setItem("vpn-chain-theme", value);
+      else localStorage.removeItem("vpn-chain-theme");
+    }} catch (e) {{}}
+  }}
+  if (themeBtn) {{
+    themeBtn.addEventListener("click", function (ev) {{
+      if (ev.shiftKey) {{
+        document.documentElement.removeAttribute("data-theme");
+        storeTheme(null);
+      }} else {{
+        var next = effectiveTheme() === "dark" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", next);
+        storeTheme(next);
+      }}
+      paintTheme();
+    }});
+  }}
+  if (window.matchMedia) {{
+    var mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq.addEventListener) mq.addEventListener("change", paintTheme);
+  }}
   // Начальная вкладка: из хэша (#conns) либо «Выходы». Ждём DOMContentLoaded:
   // htmx (он в <head>) вешает обработчики клика на этом же событии раньше нас,
   // иначе первый программный клик уходит в пустоту.
   document.addEventListener("DOMContentLoaded", function () {{
+    paintTheme();
     var start = (location.hash || "").replace(/^#/, "");
     if (!tabs.some(function (b) {{ return b.dataset.tab === start; }})) start = "channels";
     var btn = tabs.filter(function (b) {{ return b.dataset.tab === start; }})[0];
@@ -990,6 +1037,32 @@ mod tests {
         // у select смены выхода — это действие оператора, а не опрос)
         assert!(!pi.contains("hx-get=\"frag/pins\""));
         assert!(!pi.contains("every "));
+    }
+
+    /// Кнопка явной смены темы: по умолчанию системная (color-scheme
+    /// light dark + light-dark()), выбор хранится в localStorage; медиа-запроса
+    /// prefers-color-scheme в CSS больше нет — за него отвечает color-scheme.
+    #[test]
+    fn page_has_theme_toggle() {
+        let html = page("nonce123", 2);
+        assert!(html.contains("id=\"theme-toggle\""));
+        assert!(html.contains("class=\"theme-btn\""));
+        assert!(html.contains("vpn-chain-theme"));
+        assert!(html.contains("data-theme"));
+        // ранний скрипт в <head> ставит тему до отрисовки (без мигания)
+        let head_end = html.find("</head>").unwrap();
+        let head = &html[..head_end];
+        assert!(
+            head.contains("localStorage.getItem(\"vpn-chain-theme\")"),
+            "тема должна ставиться в <head>: {head}"
+        );
+        // Shift+клик сбрасывает выбор к системной теме
+        assert!(html.contains("ev.shiftKey"));
+        assert!(PANEL_CSS.contains("light-dark("));
+        assert!(PANEL_CSS.contains(":root[data-theme=\"light\"]"));
+        assert!(PANEL_CSS.contains(":root[data-theme=\"dark\"]"));
+        assert!(!PANEL_CSS.contains("@media (prefers-color-scheme"));
+        assert!(PANEL_CSS.contains(".theme-btn"));
     }
 
     /// Вкладка «Пины»: форма закрепления, список с удалением, уведомления,

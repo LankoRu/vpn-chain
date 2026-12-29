@@ -1,49 +1,33 @@
-/* Панель vpn-chain: светлая/тёмная тема, системные шрифты, без внешних ресурсов. */
+/* Панель vpn-chain: светлая/тёмная тема (системная или явная кнопкой в шапке),
+   системные шрифты, без внешних ресурсов. Тема переключается через
+   color-scheme на <html> (data-theme="light|dark"); значения цветов пары
+   light/dark заданы функцией light-dark(). */
 :root {
   color-scheme: light dark;
-  --bg: #eef2f8;
-  --bg-glow: #dbe7ff;
-  --card: #ffffff;
-  --card-2: #f8fafc;
-  --ink: #0f172a;
-  --ink-2: #334155;
-  --muted: #6b7a90;
-  --line: #e3e9f2;
-  --line-2: #eef2f8;
-  --ok: #12864a;
-  --ok-bg: #e6f6ec;
-  --dead: #c0392b;
-  --dead-bg: #fdecec;
-  --warn: #9a5b00;
-  --warn-bg: #fdf0dc;
-  --accent: #2b5cd9;
-  --accent-bg: #e7eefc;
-  --route-bg: #e7eefc;
+  --bg: light-dark(#eef2f8, #0a0e15);
+  --bg-glow: light-dark(#dbe7ff, #101c33);
+  --card: light-dark(#ffffff, #121823);
+  --card-2: light-dark(#f8fafc, #0f1520);
+  --ink: light-dark(#0f172a, #e8edf6);
+  --ink-2: light-dark(#334155, #c2ccdb);
+  --muted: light-dark(#6b7a90, #8a99ae);
+  --line: light-dark(#e3e9f2, #212b3a);
+  --line-2: light-dark(#eef2f8, #19222f);
+  --ok: light-dark(#12864a, #46d189);
+  --ok-bg: light-dark(#e6f6ec, rgba(70, 209, 137, 0.13));
+  --dead: light-dark(#c0392b, #f4776a);
+  --dead-bg: light-dark(#fdecec, rgba(244, 119, 106, 0.13));
+  --warn: light-dark(#9a5b00, #f2b144);
+  --warn-bg: light-dark(#fdf0dc, rgba(242, 177, 68, 0.13));
+  --accent: light-dark(#2b5cd9, #7ea6ff);
+  --accent-bg: light-dark(#e7eefc, rgba(126, 166, 255, 0.14));
+  --route-bg: light-dark(#e7eefc, rgba(126, 166, 255, 0.12));
   --radius: 14px;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0a0e15;
-    --bg-glow: #101c33;
-    --card: #121823;
-    --card-2: #0f1520;
-    --ink: #e8edf6;
-    --ink-2: #c2ccdb;
-    --muted: #8a99ae;
-    --line: #212b3a;
-    --line-2: #19222f;
-    --ok: #46d189;
-    --ok-bg: rgba(70, 209, 137, 0.13);
-    --dead: #f4776a;
-    --dead-bg: rgba(244, 119, 106, 0.13);
-    --warn: #f2b144;
-    --warn-bg: rgba(242, 177, 68, 0.13);
-    --accent: #7ea6ff;
-    --accent-bg: rgba(126, 166, 255, 0.14);
-    --route-bg: rgba(126, 166, 255, 0.12);
-  }
-}
+/* Явный выбор темы кнопкой: перекрывает системную (атрибут ставит JS). */
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 
@@ -82,7 +66,26 @@ body {
   font-weight: 650;
   letter-spacing: 0.01em;
 }
+.top-right { display: flex; align-items: center; gap: 0.65rem; }
 .top-meta { color: var(--muted); font-size: 0.82rem; }
+.theme-btn {
+  font: inherit;
+  font-size: 0.95rem;
+  line-height: 1;
+  width: 2rem;
+  height: 2rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.theme-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--card); }
+.theme-btn:focus-visible { outline: 2px solid var(--accent-bg); border-color: var(--accent); }
 
 /* живая точка */
 .pulse {
@@ -227,14 +230,9 @@ main { max-width: 1180px; margin: 0 auto; }
   font-weight: 650;
   letter-spacing: 0.02em;
 }
-.kind-reality { color: #0f7a52; background: #e3f5ee; }
-.kind-xhttp { color: #2b5cd9; background: #e7eefc; }
-.kind-awg { color: #7a3ecb; background: #f0e9fc; }
-@media (prefers-color-scheme: dark) {
-  .kind-reality { color: #5be0a8; background: rgba(91, 224, 168, 0.13); }
-  .kind-xhttp { color: #8fb2ff; background: rgba(143, 178, 255, 0.14); }
-  .kind-awg { color: #c4a0ff; background: rgba(196, 160, 255, 0.14); }
-}
+.kind-reality { color: light-dark(#0f7a52, #5be0a8); background: light-dark(#e3f5ee, rgba(91, 224, 168, 0.13)); }
+.kind-xhttp { color: light-dark(#2b5cd9, #8fb2ff); background: light-dark(#e7eefc, rgba(143, 178, 255, 0.14)); }
+.kind-awg { color: light-dark(#7a3ecb, #c4a0ff); background: light-dark(#f0e9fc, rgba(196, 160, 255, 0.14)); }
 
 /* ── выходы ────────────────────────────────────────────── */
 .exit {
