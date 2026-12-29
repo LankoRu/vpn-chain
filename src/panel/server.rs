@@ -299,6 +299,7 @@ fn route_inner<A: XrayApi>(
         }
         ("POST", "/action/pin-add") => pin_add(body, shared, applier, state_path),
         ("POST", "/action/pin-remove") => pin_remove(body, shared, applier, state_path),
+        ("POST", "/action/pin-move") => pin_move(body, shared, applier, state_path),
         ("POST", _) | ("PUT", _) | ("DELETE", _) | ("PATCH", _) => {
             Reply::text(405, "метод не поддерживается")
         }
@@ -395,6 +396,79 @@ fn pin_add<A: XrayApi>(
         &candidate,
         shared.nonce(),
         pin_notice(true, format!("пин закреплён: {domain} → {exit}")),
+    )
+}
+
+/// `POST /action/pin-move`: смена выхода существующего пина в его строке.
+/// Один POST = одна замена routing (без снятия и повторного закрепления).
+fn pin_move<A: XrayApi>(
+    body: &str,
+    shared: &Shared,
+    applier: &Mutex<ForceApplier<A>>,
+    state_path: &Path,
+) -> Reply {
+    let form = match pin_form(body, shared) {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let Some(domain) = form.get("domain").map(String::as_str) else {
+        return Reply::text(400, "не указан домен");
+    };
+    let Some(exit) = form.get("exit").map(String::as_str) else {
+        return Reply::text(400, "не указан выход");
+    };
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let Some(current) = state.pins.iter().find(|pin| pin.domain == domain) else {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(false, format!("пин не найден: {domain}")),
+        );
+    };
+    // Тот же выход — ничего не меняем, xray не трогаем (select шлёт change
+    // даже при выборе текущего значения).
+    if current.exit == exit {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(true, format!("пин уже закреплён за выходом {exit}")),
+        );
+    }
+    let mut candidate = state.clone();
+    if let Err(error) = candidate.move_pin(domain, exit) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(false, format!("выход пина не изменён: {error}")),
+        );
+    }
+    let mut guard = applier.lock().expect("замок force");
+    if let Err(error) = apply_routing(&mut guard, &candidate) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(false, format!("выход пина не изменён: {error}")),
+        );
+    }
+    if let Err(error) = crate::cli::save_state(state_path, &candidate) {
+        return pin_reply(
+            &state,
+            shared.nonce(),
+            pin_notice(
+                false,
+                format!("routing изменён, но состояние не записано: {error}"),
+            ),
+        );
+    }
+    drop(guard);
+    shared.mark_dirty();
+    pin_reply(
+        &candidate,
+        shared.nonce(),
+        pin_notice(true, format!("выход пина изменён: {domain} → {exit}")),
     )
 }
 
@@ -971,10 +1045,11 @@ mod tests {
         assert!(reply.body.contains("music.yandex.ru"));
         assert!(reply.body.contains("hx-post=\"action/pin-add\""));
         assert!(reply.body.contains("hx-post=\"action/pin-remove\""));
+        assert!(reply.body.contains("hx-post=\"action/pin-move\""));
         // вкладка не опрашивается: иначе уведомление об итоге действия
         // затиралось бы следующим опросом через TTL
-        assert!(!reply.body.contains("hx-trigger"), "{}", reply.body);
         assert!(!reply.body.contains("hx-get=\"frag/pins\""));
+        assert!(!reply.body.contains("every "));
         // носитель подставлен, плейсхолдеров не осталось
         assert!(reply.body.contains("value=\"nonce-value\""));
         assert!(!reply.body.contains("{nonce}"));
@@ -1164,6 +1239,126 @@ mod tests {
                 .any(|p| p.domain.contains("fail.example.com")),
             "пин не должен попасть в состояние при сбое xray"
         );
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+    }
+
+    /// Смена выхода пина в строке: один `adrules` и запись состояния.
+    #[test]
+    fn pin_move_changes_exit_with_one_routing_replace() {
+        let temp = temp_state("pinmove");
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+        let reply = route(
+            "POST",
+            "/action/pin-move",
+            "domain=music.yandex.ru&exit=fr&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(
+            calls.borrow().len(),
+            1,
+            "одна замена routing: {:?}",
+            calls.borrow()
+        );
+        let call = calls.borrow().first().cloned().unwrap();
+        assert!(
+            call.starts_with("api adrules --server 127.0.0.1:10085 -t 20 "),
+            "{call}"
+        );
+        let st = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(st.pins.len(), 1, "пин не должен дублироваться");
+        assert_eq!(st.pins[0].domain, "music.yandex.ru");
+        assert_eq!(st.pins[0].exit, "fr");
+        assert!(reply
+            .body
+            .contains("выход пина изменён: music.yandex.ru → fr"));
+        // в строке выбран новый выход
+        assert!(reply
+            .body
+            .contains("<option value=\"fr\" selected>fr</option>"));
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+    }
+
+    /// Смена на тот же выход — no-op: xray не зовётся, состояние прежнее.
+    #[test]
+    fn pin_move_same_exit_is_noop() {
+        let temp = temp_state("pinmovesame");
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+        let reply = route(
+            "POST",
+            "/action/pin-move",
+            "domain=music.yandex.ru&exit=se&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(
+            calls.borrow().is_empty(),
+            "лишняя замена routing: {:?}",
+            calls.borrow()
+        );
+        assert!(reply.body.contains("уже закреплён за выходом se"));
+        std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
+    }
+
+    /// Отказы смены выхода: неизвестный домен, несуществующий выход, нет
+    /// носителя — состояние и xray не тронуты.
+    #[test]
+    fn pin_move_rejections_leave_state_untouched() {
+        let temp = temp_state("pinmovereject");
+        let shared = shared();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let lock = Mutex::new(applier(calls.clone(), &temp.path));
+
+        let reply = route(
+            "POST",
+            "/action/pin-move",
+            "domain=nope.example.com&exit=fr&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("notice warn"));
+        assert!(reply.body.contains("пин не найден"), "{}", reply.body);
+
+        let reply = route(
+            "POST",
+            "/action/pin-move",
+            "domain=music.yandex.ru&exit=zz&nonce=nonce-value",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(
+            reply.body.contains("выход пина не изменён"),
+            "{}",
+            reply.body
+        );
+
+        // без носителя
+        let reply = route(
+            "POST",
+            "/action/pin-move",
+            "domain=music.yandex.ru&exit=fr",
+            &shared,
+            &lock,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 403);
+
+        assert!(calls.borrow().is_empty(), "xray не должен вызываться");
+        let st = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(st.pins.len(), 1);
+        assert_eq!(st.pins[0].exit, "se");
         std::fs::remove_dir_all(temp.path.parent().unwrap()).ok();
     }
 

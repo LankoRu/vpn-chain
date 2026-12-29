@@ -454,7 +454,8 @@ pub fn pins_view(
     out.push_str(
         "<p class=\"muted small\">Домен или суффикс: без префикса добавляется <code>domain:</code> \
          (домен и поддомены). Явные префиксы xray — <code>full:</code>, <code>keyword:</code>, \
-         <code>regexp:</code> — сохраняются как есть. Пин применяется к правилам роутинга \
+         <code>regexp:</code> — сохраняются как есть. Выход пина меняется в его строке \
+         (список выходов) — это одна замена routing. Пин применяется к правилам роутинга \
          живьём (<code>xray api adrules</code>), без перезапуска xray.</p>",
     );
     // Форма закрепления нового домена за выходом.
@@ -489,21 +490,56 @@ pub fn pins_view(
     );
     for pin in pins {
         out.push_str(&format!(
-            "<tr><td class=\"pin-domain\"><code>{}</code></td>\
-             <td><span class=\"chip\">{}</span></td>\
+            "<tr><td class=\"pin-domain\"><code>{domain}</code></td>\
+             <td>{exit_form}</td>\
              <td class=\"num\"><form method=\"post\" action=\"action/pin-remove\" \
              hx-post=\"action/pin-remove\" hx-target=\"#pane\" hx-swap=\"innerHTML\">\
              <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">\
-             <input type=\"hidden\" name=\"domain\" value=\"{}\">\
+             <input type=\"hidden\" name=\"domain\" value=\"{domain}\">\
              <button type=\"submit\" class=\"btn ghost danger\" title=\"Снять пин\">×</button>\
              </form></td></tr>",
-            escape(&pin.domain),
-            escape(&pin.exit),
-            escape(&pin.domain),
+            domain = escape(&pin.domain),
+            exit_form = pin_exit_form(pin, exits),
         ));
     }
     out.push_str("</tbody></table></div>");
     pane_static(&out)
+}
+
+/// Форма смены выхода пина в строке: select с выходами, отправка на `change`
+/// (один POST `action/pin-move`, одна замена routing — без снятия и повторного
+/// закрепления). Текущий выход выделен `selected`; если его нет в списке
+/// выходов (состояние правили руками), он всё равно попадает в опции, чтобы
+/// select не показывал чужое значение.
+fn pin_exit_form(pin: &crate::state::Pin, exits: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "<form class=\"pin-exit-form\" method=\"post\" action=\"action/pin-move\" \
+         hx-post=\"action/pin-move\" hx-trigger=\"change\" hx-target=\"#pane\" hx-swap=\"innerHTML\">\
+         <input type=\"hidden\" name=\"nonce\" value=\"{nonce}\">",
+    );
+    out.push_str(&format!(
+        "<input type=\"hidden\" name=\"domain\" value=\"{}\">",
+        escape(&pin.domain)
+    ));
+    out.push_str(&format!(
+        "<select name=\"exit\" class=\"pin-exit\" aria-label=\"выход пина {}\">",
+        escape(&pin.domain)
+    ));
+    let mut options: Vec<&str> = exits.iter().map(String::as_str).collect();
+    if !options.iter().any(|e| *e == pin.exit) {
+        options.insert(0, pin.exit.as_str());
+    }
+    for exit in options {
+        let selected = if exit == pin.exit { " selected" } else { "" };
+        out.push_str(&format!(
+            "<option value=\"{0}\"{1}>{0}</option>",
+            escape(exit),
+            selected
+        ));
+    }
+    out.push_str("</select></form>");
+    out
 }
 
 /// Обёртка неопрашиваемого фрагмента (вкладка «Пины»): пины меняются только
@@ -950,11 +986,10 @@ mod tests {
         // а опрос затирал бы уведомление об итоге действия через TTL.
         let pi = pins(&status);
         assert!(pi.starts_with("<div class=\"pane\">"), "{pi:.120}");
-        assert!(
-            !pi.contains("hx-trigger"),
-            "вкладка пинов не должна опрашиваться"
-        );
+        // опроса нет: ни hx-get на фрагмент, ни триггера every (hx-trigger="change"
+        // у select смены выхода — это действие оператора, а не опрос)
         assert!(!pi.contains("hx-get=\"frag/pins\""));
+        assert!(!pi.contains("every "));
     }
 
     /// Вкладка «Пины»: форма закрепления, список с удалением, уведомления,
@@ -996,6 +1031,13 @@ mod tests {
         assert!(html.contains("domain:chatgpt.com"));
         assert!(html.contains("action=\"action/pin-remove\""));
         assert!(html.contains("name=\"domain\" value=\"domain:chatgpt.com\""));
+        // смена выхода в строке: select с выходами, отправка по change
+        assert!(html.contains("action=\"action/pin-move\""));
+        assert!(html.contains("hx-post=\"action/pin-move\""));
+        assert!(html.contains("hx-trigger=\"change\""));
+        assert!(html.contains("<select name=\"exit\" class=\"pin-exit\""));
+        assert!(html.contains("<option value=\"se\" selected>se</option>"));
+        assert!(html.contains("<option value=\"fr\">fr</option>"));
         assert!(html.contains("class=\"notice ok\">✓ пин закреплён</p>"));
         // враждебный домен не становится разметкой
         assert!(!html.contains("<script>alert(1)</script>"), "{html}");
@@ -1010,6 +1052,20 @@ mod tests {
             }),
         );
         assert!(rejected.contains("class=\"notice warn\">⚠ пин не добавлен: дубль</p>"));
+        // выход пина не из списка выходов (состояние правили руками) —
+        // всё равно попадает в опции, чтобы select не показывал чужое значение
+        let orphan = pins_view(
+            &[Pin {
+                domain: "domain:orphan.example".to_string(),
+                exit: "zz".to_string(),
+            }],
+            &exits,
+            None,
+        );
+        assert!(
+            orphan.contains("<option value=\"zz\" selected>zz</option>"),
+            "{orphan}"
+        );
         // пустой список
         let empty = pins_view(&[], &exits, None);
         assert!(empty.contains("Пинов нет"));

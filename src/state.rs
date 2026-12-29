@@ -776,6 +776,21 @@ impl State {
         Ok(())
     }
 
+    /// Меняет выход строгого пина (домен прежний). При ошибке состояние не
+    /// меняется: несуществующий домен или выход — ошибка валидации.
+    pub fn move_pin(&mut self, domain: &str, exit: &str) -> Result<(), StateError> {
+        let mut candidate = self.clone();
+        let pin = candidate
+            .pins
+            .iter_mut()
+            .find(|pin| pin.domain == domain)
+            .ok_or_else(|| StateError::PinNotFound(domain.to_string()))?;
+        pin.exit = exit.to_string();
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
     /// Удаляет пин домена. При ошибке состояние не меняется.
     pub fn remove_pin(&mut self, domain: &str) -> Result<Pin, StateError> {
         let mut candidate = self.clone();
@@ -1374,6 +1389,29 @@ mod tests {
         let removed = state.remove_pin("blocked.example").unwrap();
         assert_eq!(removed.exit, "nl");
         assert_eq!(state.pins.len(), 1);
+    }
+
+    #[test]
+    fn move_pin_changes_exit_only() {
+        let mut state = sample_state();
+        state.add_exit(sample_exit("nl", FWMARK_BASE + 1)).unwrap();
+        let before = state.clone();
+        state.move_pin("example.com", "nl").unwrap();
+        assert_eq!(state.pins.len(), 1);
+        assert_eq!(state.pins[0].domain, "example.com");
+        assert_eq!(state.pins[0].exit, "nl");
+        // несуществующий домен / выход — ошибка, состояние не тронуто
+        let after_move = state.clone();
+        assert_eq!(
+            state.move_pin("nope.example", "nl").unwrap_err(),
+            StateError::PinNotFound("nope.example".to_string())
+        );
+        assert_eq!(
+            state.move_pin("example.com", "zz").unwrap_err(),
+            StateError::PinTargetMissing("zz".to_string())
+        );
+        assert_eq!(state, after_move);
+        assert_ne!(before, state);
     }
 
     #[test]
