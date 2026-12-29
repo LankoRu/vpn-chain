@@ -510,6 +510,46 @@ fn user_add_rejects_when_awg_entrance_missing() {
 }
 
 #[test]
+fn user_add_failure_leaves_state_untouched() {
+    // Клиентский конфиг собирается до записи состояния: ошибка ключей не
+    // должна оставлять «добавленного, но не выданного» пользователя.
+    let dir = TempDir::new("atomic");
+    let mut state = base_state();
+    state.entrance.awg.as_mut().expect("awg").private_key = "не-ключ".to_string();
+    let path = state_file(&dir, &state);
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let runner = MockRunner::default();
+
+    let error = user_cli(&path, &["add", "bob"], &restarts, &runner).unwrap_err();
+    assert!(
+        error.to_string().contains("клиентский AWG-конфиг"),
+        "{error}"
+    );
+    assert_eq!(load(&path).users.len(), 1, "состояние не изменилось");
+}
+
+#[test]
+fn user_sub_still_links_when_awg_broken() {
+    // Подписка деградирует: ссылка Reality остаётся, AWG-блок — с пометкой.
+    let dir = TempDir::new("degrade");
+    let mut state = base_state();
+    state.entrance.awg.as_mut().expect("awg").private_key = "не-ключ".to_string();
+    let path = state_file(&dir, &state);
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let runner = MockRunner::default();
+
+    user_cli(&path, &["sub", "alice", "--print"], &restarts, &runner)
+        .expect("подписка собирается с битым AWG-ключом");
+    let state = load(&path);
+    let text = subscription_text(&state, &state.users[0]).expect("подписка");
+    assert!(text.contains("vless://11111111-1111-1111-1111-111111111111"));
+    assert!(text.contains("параметры входа не выданы"));
+    assert!(is_sub_token(
+        state.users[0].sub_token.as_deref().expect("токен")
+    ));
+}
+
+#[test]
 fn user_add_accepts_client_side_public_key() {
     let dir = TempDir::new("client-key");
     let path = state_file(&dir, &base_state());

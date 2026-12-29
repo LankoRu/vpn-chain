@@ -365,16 +365,25 @@ pub fn subscription_text(state: &State, user: &User) -> Result<String, UserError
     let mut out = String::new();
     out.push_str(&format!("# vpn-chain: подписка `{}`\n", user.name));
     out.push_str(&format!("{link}\n"));
+    // Блок AWG — по возможности: битый ключ входа или невалидное состояние
+    // не должны лишать пользователя ссылки Reality (она уже в тексте).
     if state.entrance.awg.is_some() {
-        out.push_str("\n# AmneziaWG 3.1 — параметры входа (ключи генерирует клиент):\n");
-        let params = awg::entrance_client_params(state, &user.name, default_dns(state))
-            .map_err(|e| UserError::AwgKey(e.to_string()))?;
-        for line in params.lines() {
-            out.push_str(&format!("# {line}\n"));
+        match awg::entrance_client_params(state, &user.name, default_dns(state)) {
+            Ok(params) => {
+                out.push_str("\n# AmneziaWG 3.1 — параметры входа (ключи генерирует клиент):\n");
+                for line in params.lines() {
+                    out.push_str(&format!("# {line}\n"));
+                }
+                out.push_str(
+                    "# готовый конфиг с ключами на сервере: vpn-chain awg client <имя> (меняет AWG-identity)\n",
+                );
+            }
+            Err(error) => {
+                out.push_str(&format!(
+                    "\n# AmneziaWG: параметры входа не выданы ({error}); ключи входа проверьте в entrance.awg\n"
+                ));
+            }
         }
-        out.push_str(
-            "# готовый конфиг с ключами на сервере: vpn-chain awg client <имя> (меняет AWG-identity)\n",
-        );
     }
     Ok(out)
 }
@@ -677,6 +686,17 @@ mod tests {
         assert!(text.contains("PublicKey"));
         assert!(!text.contains(&state.entrance.reality.private_key));
         assert!(!text.contains(&state.entrance.awg.as_ref().expect("awg").private_key));
+    }
+
+    #[test]
+    fn subscription_degrades_when_awg_keys_are_broken() {
+        // Битый ключ AWG-входа не должен ломать выдачу ссылки Reality.
+        let mut state = base_state();
+        state.users[0].sub_token = Some(new_sub_token().expect("токен"));
+        state.entrance.awg.as_mut().expect("awg").private_key = "не-ключ".to_string();
+        let text = subscription_text(&state, &state.users[0]).expect("подписка");
+        assert!(text.contains("vless://11111111-1111-1111-1111-111111111111"));
+        assert!(text.contains("параметры входа не выданы"));
     }
 
     #[test]

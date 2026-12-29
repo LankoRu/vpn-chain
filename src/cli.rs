@@ -791,29 +791,39 @@ fn cmd_user(
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
             let user = issued.user.clone();
-            state
+            // Порядок важен: состояние пишется только когда клиентский конфиг
+            // уже собран, иначе ошибка ключей оставила бы «добавленного, но
+            // не выданного» пользователя (state уже на диске).
+            let mut candidate = state.clone();
+            candidate
                 .add_user(user.clone())
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            save_state(state_path, &state)?;
+            let client_side_key = public_key.is_some();
+            let client_config = match issued.awg_client_private_key.as_deref() {
+                Some(private) => Some(
+                    crate::awg::entrance_client_config(
+                        &candidate,
+                        &user.name,
+                        private,
+                        DEFAULT_AWG_DNS,
+                        crate::awg::DEFAULT_TUNNEL_ALLOWED_IPS,
+                        crate::awg::DEFAULT_TUNNEL_KEEPALIVE_SECS,
+                    )
+                    .map_err(|error| anyhow::anyhow!("клиентский AWG-конфиг: {error}"))?,
+                ),
+                None => None,
+            };
+            save_state(state_path, &candidate)?;
+            state = candidate;
             println!(
                 "пользователь добавлен: {} (id {}, awg {}, uuid {})",
                 user.name, user.id, user.awg_address, user.reality_uuid
             );
             // Пару сгенерировал сервер: отдаём конфиг, приватный ключ в state
             // не попадает (тот же порядок, что у `awg client`).
-            let client_side_key = public_key.is_some();
-            if let Some(private) = issued.awg_client_private_key.as_deref() {
-                let config = crate::awg::entrance_client_config(
-                    &state,
-                    &user.name,
-                    private,
-                    DEFAULT_AWG_DNS,
-                    crate::awg::DEFAULT_TUNNEL_ALLOWED_IPS,
-                    crate::awg::DEFAULT_TUNNEL_KEEPALIVE_SECS,
-                )
-                .map_err(|error| anyhow::anyhow!("клиентский AWG-конфиг: {error}"))?;
+            if let Some(config) = client_config.as_deref() {
                 match awg_out.as_deref() {
-                    Some(path) => write_private_file(path, &config)?,
+                    Some(path) => write_private_file(path, config)?,
                     None => print!("{config}"),
                 }
             } else if client_side_key {
