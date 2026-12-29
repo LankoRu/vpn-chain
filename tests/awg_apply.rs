@@ -428,6 +428,53 @@ fn release_single_exit_keeps_entrance() {
 }
 
 #[test]
+fn release_entrance_by_name_keeps_exits_running() {
+    // Отзыв входа на живом сервере: `awg release --name awg-in` обязан снять
+    // только вход. Без этого name трактуется как выход (исчез бы интерфейс
+    // awg-awg-in, которого нет), а release без имени снял бы живые выходы.
+    let mock = MockRunner::default();
+    let state = sample_state();
+    apply_awg(&state, &mock).unwrap();
+    // Команды самого release: apply тоже делает идемпотентные `ip rule del`.
+    let applied = mock.commands().len();
+    release_awg(&state, Some("awg-in"), &mock).unwrap();
+    let commands = mock.commands();
+    let released = &commands[applied..];
+    let released_has = |needle: &str| released.iter().any(|cmd| cmd == needle);
+
+    assert_eq!(
+        mock.links(),
+        HashSet::from(["awg-se".to_string()]),
+        "интерфейс выхода должен остаться"
+    );
+    assert_eq!(
+        mock.rules(),
+        HashSet::from([("0x100".to_string(), "256".to_string())]),
+        "маршрутизация выхода должна остаться"
+    );
+    assert!(
+        !mock.nft_table.get(),
+        "nft-правила входа относятся ко входу и снимаются"
+    );
+    assert!(released_has("ip rule del fwmark 0x1 lookup 100"));
+    assert!(released_has("nft delete table inet vpn_chain"));
+    assert!(released_has("ip link del awg-in"));
+    for forbidden in [
+        "ip rule del fwmark 0x100 lookup 256",
+        "ip route flush table 256",
+        "ip link del awg-se",
+    ] {
+        assert!(
+            !released_has(forbidden),
+            "release входа не должен трогать выход: {forbidden}"
+        );
+    }
+
+    // Короткое имя тоже работает (интерфейс входа — awg-in)
+    release_awg(&state, Some("in"), &mock).unwrap();
+}
+
+#[test]
 fn release_missing_exit_removes_interface_by_name() {
     // Выход уже удалён из состояния, но интерфейс остался: снимаем по имени,
     // без правил/таблицы (fwmark неизвестен).

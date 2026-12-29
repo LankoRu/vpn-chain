@@ -154,28 +154,38 @@ ExecStartPost=vpn-chain --state /etc/vpn-chain/state.json awg-setup %i
 2. Установить юнит: `install -m 644 config/vpn-chain-awg@.service.tpl
    /etc/systemd/system/vpn-chain-awg@.service` (копировать **без** суффикса
    `.tpl`!), `systemctl daemon-reload`.
-3. Открыть UDP: `ufw allow 443/udp` (порт в согласованном списке наружу) и
-   `ufw status`. Проверить с аварийным таймером отката, как при включении ufw.
+3. firewall (ufw = iptables, цепочки на priority `filter`, зарегистрированы
+   раньше нашей nft-цепочки → её `accept` не переопределяет ufw-`DROP`):
+   ```bash
+   ufw allow 443/udp comment 'vpn-chain AWG-вход'
+   ufw allow from <подсеть входа>/24 comment 'vpn-chain AWG-туннель'
+   ```
+   Второе правило обязательно: TPROXY-пакеты из туннеля идут с **исходным**
+   dport (53, 80, 443, …), а не 12345, и без разрешения подсети входа
+   попадают под `default deny incoming`. Разрешение по подсети не открывает
+   вход снаружи: адреса из неё приходят только с интерфейса `awg-in`.
 4. Поднять вход: `systemctl enable --now vpn-chain-awg@awg-in.service`
    (или `vpn-chain awg apply`). Должны появиться: интерфейс `awg-in`,
    слушатель `443/udp`, `ip route ... table 100`,
    `ip rule fwmark 0x1 lookup 100`, nft-таблица `vpn_chain`.
-5. Проверить порядок nft и ufw — это место, где схема может не сработать:
-   собственная цепочка `input` в таблице `vpn_chain` имеет priority `filter`
-   (0) и выполняется **после** ufw-цепочек (-150/-100), а `meta mark 1 accept`
-   обязателен для TPROXY-пакетов с dport ≠ 443. После подключения клиента
-   смотри счётчики `nft list chain inet vpn_chain input` и
-   `nft list chain inet filter ufw-before-input`; если пакеты с маркой 1
-   доходят до deny — поднимай priority нашей цепочки выше ufw (и фиксируй это
-   здесь же).
+5. Проверить порядок правил счётчиками, а не схемой: наша цепочка `input` в
+   таблице `vpn_chain` стоит на priority `filter` (0) — том же, что и
+   ufw-фильтр, но зарегистрирована позже, поэтому ufw-`DROP` для неё
+   решающий, а собственный `meta mark 1 accept` от дропа не спасает. После
+   подключения клиента смотри `nft list chain inet vpn_chain input`
+   (прероутинг должен набирать пакеты) и счётчики `iptables -L INPUT -v -n`
+   (правило подсети входа должно расти, а не `ufw-reject-input`).
 6. Проверить живьём: `awg show` (handshake ≠ «never», transfer растёт),
    `ping <адрес входа в подсети>` с клиента, затем запрос к заблокированному
    сайту (ожидание — через выход) и к RU-сайту (ожидание — напрямую). Строки
    `[awg-tproxy -> ...]` видны в бегущем списке панели.
-7. Откат: `vpn-chain awg release --name`-режим не подходит (это выход) —
-   `systemctl disable --now vpn-chain-awg@awg-in.service`, затем
-   `vpn-chain awg release` (снимет nft/таблицу 100 и вход) и
-   `ufw delete allow 443/udp`.
+7. Откат (выходы `awg-*` тронуты не будут):
+   ```bash
+   systemctl disable --now vpn-chain-awg@awg-in.service
+   vpn-chain --state /etc/vpn-chain/state.json awg release --name awg-in
+   ufw delete allow 443/udp
+   ufw delete allow from <подсеть входа>/24
+   ```
 
 ## Ограничения
 

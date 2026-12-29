@@ -214,7 +214,8 @@ pub enum AwgCommand {
     Apply,
     /// Снять AWG-интерфейсы; без `--name` — все вместе со входом.
     Release {
-        /// Имя выхода; по умолчанию снимаются все выходы и вход.
+        /// Имя выхода (`awg-in` — только вход, выходы не трогаются); по
+        /// умолчанию снимаются все выходы и вход.
         #[arg(long)]
         name: Option<String>,
     },
@@ -928,7 +929,10 @@ fn cmd_awg(state_path: &Path, command: AwgCommand, runner: &dyn CommandRunner) -
         }
         AwgCommand::Release { name } => {
             release_awg(&state, name.as_deref(), runner).context("снятие AWG-интерфейсов")?;
-            match name {
+            match name.as_deref() {
+                Some(crate::awg_apply::ENTRANCE_IFACE) | Some("in") => {
+                    println!("AWG-вход снят, выходы не тронуты")
+                }
                 Some(name) => println!("AWG-интерфейс выхода `{name}` снят"),
                 None => println!("AWG-интерфейсы сняты"),
             }

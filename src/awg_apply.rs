@@ -187,7 +187,8 @@ pub fn apply_awg(state: &State, runner: &dyn CommandRunner) -> Result<(), AwgApp
 
 /// Снимает AWG-интерфейсы и связанные правила. `name` — имя выхода:
 /// снимается только он (по имени интерфейса, даже если выхода уже нет в
-/// состоянии); `None` — все выходы с AWG-путём и вход (nft,
+/// состоянии); `name` = `awg-in` — только вход, выходы остаются в работе;
+/// `None` — все выходы с AWG-путём и вход (nft,
 /// tproxy-маршрутизация). Состояние для teardown не валидируется: снять
 /// интерфейсы нужно и при изменённом/невалидном state. Отсутствие
 /// интерфейса/правил — не ошибка.
@@ -197,6 +198,9 @@ pub fn release_awg(
     runner: &dyn CommandRunner,
 ) -> Result<(), AwgApplyError> {
     match name {
+        // Имя входа — не выход: иначе `release --name awg-in` молча полезло бы
+        // за интерфейсом `awg-awg-in`, а полный release снял бы живые выходы.
+        Some(ENTRANCE_IFACE) | Some("in") => return release_entrance(runner),
         Some(name) => {
             let exit = state.exits.iter().find(|exit| exit.name == name);
             match exit {
