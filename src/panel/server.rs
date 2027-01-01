@@ -337,6 +337,9 @@ fn route_inner<A: XrayApi>(
         ("POST", "/action/pin-move") => pin_move(body, shared, applier, state_path),
         // Вкладка «Пользователи» (M5 из UI): чтение — GET, изменения — POST с
         // носителем страницы, как у пинов.
+        ("GET", "/frag/rail") | ("HEAD", "/frag/rail") => {
+            rail_reply(shared, state_path, ctx, Vec::new())
+        }
         ("GET", "/frag/users") | ("HEAD", "/frag/users") => {
             users_reply(state_path, shared, ctx, None)
         }
@@ -417,6 +420,71 @@ pub struct ApplyDeps {
     pub runner: Arc<dyn CommandRunner>,
 }
 
+/// Сводка состояния для шапки: счётчики из снимка и состояния + неприменённое.
+fn rail_counts(shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> html::RailCounts {
+    let mut rail = html::RailCounts::default();
+    let apply_enabled = ctx.apply.is_some();
+    if let Some(snapshot) = shared.snapshot() {
+        let status = &snapshot.status;
+        rail.live = true;
+        rail.snapshot_seen = true;
+        rail.xray_reachable = status.xray_reachable;
+        rail.xray_uptime_secs = status.xray_uptime_secs;
+        rail.snapshot_age_secs = status.snapshot_age_secs;
+        rail.stale_after_secs = status.panel.stale_after_secs;
+        rail.conns = snapshot.rows.len();
+        rail.online = if status.online.is_empty() {
+            // карты сессий нет — считаем устройства по адресам из лога
+            let mut hosts: Vec<String> = Vec::new();
+            for row in &snapshot.rows {
+                let host = crate::panel::accesslog::source_host(&row.from).to_string();
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            hosts.len()
+        } else {
+            status.online.len()
+        };
+        rail.pins = status.pins.len();
+        for exit in &status.exits {
+            rail.exits_total += 1;
+            rail.paths_total += exit.channels.len();
+            let alive = exit.channels.iter().filter(|c| c.probed && c.alive).count();
+            rail.paths_alive += alive;
+            if alive > 0 {
+                rail.exits_alive += 1;
+            }
+        }
+    }
+    // состояние читаем всегда: учётки, пины и выходы есть и без xray
+    if let Ok(state) = crate::cli::load_state(state_path) {
+        rail.live = true;
+        rail.users = state.users.len();
+        rail.users_off = state.users.iter().filter(|user| !user.enabled).count();
+        rail.exits_total = rail.exits_total.max(state.exits.len());
+        if rail.pins == 0 {
+            rail.pins = state.pins.len();
+        }
+    }
+    rail.pending = shared.pending_ops(apply_enabled);
+    rail
+}
+
+/// Ответ сводки (`GET /frag/rail`): свой фрагмент с собственным опросом,
+/// живёт вне `#pane` и потому не зависит от активной вкладки.
+fn rail_reply(
+    shared: &Shared,
+    state_path: &Path,
+    ctx: &UsersCtx,
+    notes: Vec<(String, bool)>,
+) -> Reply {
+    let mut rail = rail_counts(shared, state_path, ctx);
+    rail.notes.extend(notes);
+    let body = html::rail_view(&rail);
+    Reply::html(200, html::inject_nonce(&body, shared.nonce()))
+}
+
 /// Вкладка «Пользователи»: таблица из состояния + признак неприменённых
 /// изменений. Состояние читается на каждый запрос, поэтому правки CLI видны
 /// без перезапуска панели.
@@ -476,6 +544,11 @@ fn user_form(body: &str, shared: &Shared) -> Result<UserForm, Reply> {
 struct UserForm(std::collections::BTreeMap<String, String>);
 
 impl UserForm {
+    /// Произвольное поле (пустая строка, если поля нет).
+    fn field(&self, key: &str) -> &str {
+        self.0.get(key).map(String::as_str).unwrap_or("")
+    }
+
     /// Обязательное поле `user` (имя или id).
     fn user(&self) -> Result<String, String> {
         self.0
@@ -844,33 +917,26 @@ fn users_apply(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -
         Ok(form) => form,
         Err(reply) => return reply,
     };
-    let _ = form;
-    let Some(deps) = &ctx.apply else {
-        return users_reply(
-            state_path,
-            shared,
-            ctx,
-            Some(html::Notice {
-                ok: false,
-                text: "применение из панели не настроено (panel serve без --config)".to_string(),
-            }),
-        );
+    // заявка из сводки (кнопка в шапке): итог возвращаем в сводку, а не во
+    // вкладку «Пользователи», которая сейчас может быть закрыта
+    let from_rail = form.field("from") == "rail";
+    let apply_enabled = ctx.apply.is_some();
+    let fail = |text: String| -> Reply {
+        if from_rail {
+            rail_reply(shared, state_path, ctx, vec![(text.clone(), false)])
+        } else {
+            users_reply(
+                state_path,
+                shared,
+                ctx,
+                Some(html::Notice { ok: false, text }),
+            )
+        }
     };
-    if !shared.try_begin_apply() {
-        return users_reply(
-            state_path,
-            shared,
-            ctx,
-            Some(html::Notice {
-                ok: false,
-                text: "применение уже выполняется — подожди окончания".to_string(),
-            }),
-        );
-    }
-    let outcome = run_apply(state_path, deps);
-    match outcome {
-        Ok(text) => {
-            shared.end_apply(true);
+    let done = |text: String| -> Reply {
+        if from_rail {
+            rail_reply(shared, state_path, ctx, vec![(text.clone(), true)])
+        } else {
             users_reply(
                 state_path,
                 shared,
@@ -878,17 +944,22 @@ fn users_apply(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -
                 Some(html::Notice { ok: true, text }),
             )
         }
+    };
+    let Some(deps) = &ctx.apply else {
+        return fail("применение из панели не настроено (panel serve без --config)".to_string());
+    };
+    if !shared.try_begin_apply() {
+        return fail("применение уже выполняется — подожди окончания".to_string());
+    }
+    let _ = apply_enabled;
+    match run_apply(state_path, deps) {
+        Ok(text) => {
+            shared.end_apply(true);
+            done(text)
+        }
         Err(error) => {
             shared.end_apply(false);
-            users_reply(
-                state_path,
-                shared,
-                ctx,
-                Some(html::Notice {
-                    ok: false,
-                    text: format!("конфиг не применён: {error}"),
-                }),
-            )
+            fail(format!("конфиг не применён: {error}"))
         }
     }
 }
@@ -1639,6 +1710,50 @@ mod tests {
         // отключённая учётка помечена, uuid усечён
         assert!(reply.body.contains("отключена"));
         assert!(reply.body.contains("11111111…"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Сводка состояния (`GET /frag/rail`): счётчики из состояния, отметка о
+    /// неприменённом и применение прямо из шапки — ответом приходит сводка.
+    #[test]
+    fn rail_counts_users_and_applies_from_header() {
+        let (temp, dir) = users_state("rail");
+        let shared = shared();
+        let (ctx, restarts) = users_ctx(&dir, true);
+        post_users(
+            "/action/user-add",
+            &format!("nonce={}&name=Рейл", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+
+        let lock = users_applier(&temp.path);
+        let reply = route_ctx("GET", "/frag/rail", "", &shared, &lock, &temp.path, &ctx);
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("class=\"rail\""), "{}", reply.body);
+        assert!(reply.body.contains("не применено"), "{}", reply.body);
+        assert!(reply.body.contains("Применить к входу"), "{}", reply.body);
+        assert!(reply.body.contains(shared.nonce()), "носитель подставлен");
+        assert!(!reply.body.contains("{nonce}"), "плейсхолдер остался");
+        assert!(reply.body.contains("data-n-users="), "{}", reply.body);
+
+        let reply = post_users(
+            "/action/users-apply",
+            &format!("nonce={}&from=rail", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert!(
+            reply.body.contains("class=\"rail\""),
+            "из шапки должен вернуться фрагмент сводки: {}",
+            reply.body
+        );
+        assert!(reply.body.contains("конфиг применён"), "{}", reply.body);
+        assert!(reply.body.contains("data-toast="), "итог не уехал в тост");
+        assert_eq!(shared.pending_ops(true), Some(0));
+        assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

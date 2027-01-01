@@ -94,9 +94,11 @@ VPS**: RU-сайты напрямую, заблокированные — чер
   apply, CLI.
 - `src/panel/` (M9) — управляющая панель входа: `accesslog.rs` (парсер/тейлер
   access-лога), `status.rs` (снимок: state + снимок перебора + `xray api`),
-  `server.rs` (routes + force), `html.rs` (htmx-фрагменты), `mod.rs` (serve,
+  `server.rs` (routes + force + сводка `GET /frag/rail`), `html.rs`
+  (htmx-фрагменты, каркас страницы и её инлайн-JS), `mod.rs` (serve,
   планировщик обновления). Статика — `assets/htmx.min.js`, `assets/panel.css`
-  (`include_str!`).
+  (`include_str!`); дизайн-система пульта (токены, состояния, dialog, фильтр) —
+  в `assets/panel.css`, внешних ресурсов панель не тянет.
 - `src/users.rs` (M5) — пользователи RU-входа: операции над state
   (`add_user`/`remove_user`/`rename_user`/`set_user_enabled`, токены подписки),
   генерация identity (UUID, AWG-пара, свободный IP подсети), сборка
@@ -206,7 +208,12 @@ VPS**: RU-сайты напрямую, заблокированные — чер
   → specs `control-panel`.
 - M9 (панель) реализована и развёрнута на русском VPS: вкладки «Выходы»,
   «Пины» (закрепить / сменить выход / снять — живьём через `xray api adrules`),
-  «Подключения», «Онлайн», кнопка темы; `panel serve|snapshot`, `exit force`.
+  «Пользователи», «Подключения», «Онлайн»; `panel serve|snapshot`, `exit force`.
+  Change `m10-panel-ui` (переоформление в диспетчерский пульт: сводка состояния
+  с полосой «не применено», счётчики вкладок, копирование значений, диалог
+  подтверждения вместо `confirm()`, фильтр соединений, клавиатура и
+  `prefers-reduced-motion`) реализован и принят скриншотами — на русском VPS
+  ещё НЕ развёрнут (задача 4.1, только по команде).
 - AWG-вход **развёрнут на русском VPS** (2026-12-29): юнит
   `vpn-chain-awg@awg-in.service` enabled, 443/udp открыт, правило mark 0x1 в
   `/etc/ufw/before.rules`, `awg-in` поднят, клиентские конфиги —

@@ -43,9 +43,250 @@ fn pane(path: &str, interval_ms: u64, inner: &str) -> String {
     )
 }
 
-/// Каркас страницы: вкладки («Выходы», «Пины», «Пользователи», «Подключения», «Онлайн») и одна
-/// область контента. Каждая вкладка грузит свой фрагмент, который дальше
-/// опрашивает себя сам; переключение не перезагружает страницу.
+/// JS страницы: тема, вкладки (мышь и клавиатура), счётчики из сводки,
+/// копирование, диалог подтверждения, фильтр соединений. Впечатан, внешних
+/// запросов нет.
+const PAGE_JS: &str = r##"(function () {
+  var doc = document, root = doc.documentElement;
+  function $(sel) { return doc.querySelector(sel); }
+  function $all(sel, ctx) { return Array.prototype.slice.call((ctx || doc).querySelectorAll(sel)); }
+
+  /* тема: Авто = системная, Светлая/Тёмная = явный выбор (localStorage) */
+  var THEME_KEY = "vpn-chain-theme";
+  function storedTheme() { try { return localStorage.getItem(THEME_KEY); } catch (e) { return null; } }
+  function saveTheme(v) {
+    try { if (v) localStorage.setItem(THEME_KEY, v); else localStorage.removeItem(THEME_KEY); } catch (e) {}
+  }
+  function applyTheme(v) {
+    if (v === "light" || v === "dark") root.setAttribute("data-theme", v);
+    else root.removeAttribute("data-theme");
+    $all(".theme-seg .seg-btn").forEach(function (b) {
+      var on = (b.getAttribute("data-theme-set") || "auto") === (v || "auto");
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+  $all(".theme-seg .seg-btn").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var v = b.getAttribute("data-theme-set");
+      saveTheme(v === "auto" ? null : v);
+      applyTheme(v);
+    });
+  });
+  applyTheme(storedTheme());
+
+  /* тост: короткие подтверждения действий */
+  var toast = $("#toast"), toastTimer = null;
+  function say(msg) {
+    if (!toast || !msg) return;
+    toast.textContent = msg;
+    toast.classList.add("show");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove("show"); }, 2600);
+  }
+
+  /* вкладки: активная, счётчики, видимость панели фильтров */
+  var tabs = $all(".tab");
+  function setActive(name) {
+    tabs.forEach(function (b) {
+      var on = b.getAttribute("data-tab") === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    var tools = $("#ctools");
+    if (tools) tools.hidden = name !== "conns";
+  }
+  tabs.forEach(function (b, i) {
+    b.addEventListener("click", function () {
+      setActive(b.getAttribute("data-tab"));
+      try { history.replaceState(null, "", "#" + b.getAttribute("data-tab")); } catch (e) {}
+    });
+    b.addEventListener("keydown", function (ev) {
+      var step = ev.key === "ArrowRight" ? 1 : (ev.key === "ArrowLeft" ? -1 : 0);
+      var next = null;
+      if (ev.key === "Home") next = tabs[0];
+      else if (ev.key === "End") next = tabs[tabs.length - 1];
+      else if (step) next = tabs[(i + step + tabs.length) % tabs.length];
+      if (!next) return;
+      ev.preventDefault();
+      next.focus();
+      next.click();
+    });
+  });
+
+  /* счётчики вкладок берутся из data-n-* последней сводки */
+  function syncCounts() {
+    var rail = $("#rail .rail") || $("#rail");
+    if (!rail) return;
+    tabs.forEach(function (b) {
+      var n = rail.getAttribute("data-n-" + b.getAttribute("data-tab"));
+      var slot = b.querySelector(".tab-n");
+      if (slot) slot.textContent = n === null || n === "" ? "" : n;
+    });
+    var pulse = $(".pulse");
+    if (pulse) {
+      var live = rail.getAttribute("data-live");
+      pulse.classList.toggle("dim", live === "0");
+    }
+  }
+
+  /* копирование: буфер обмена, при недоступном API — резервный путь */
+  function fallbackCopy(text) {
+    var ta = doc.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-2000px";
+    doc.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = doc.execCommand("copy"); } catch (e) {}
+    doc.body.removeChild(ta);
+    return ok;
+  }
+  function copyText(value, btn) {
+    var done = function (ok) {
+      if (ok && btn) {
+        var was = btn.textContent;
+        btn.textContent = "скопировано";
+        btn.classList.add("copied");
+        setTimeout(function () {
+          btn.classList.remove("copied");
+          btn.textContent = was;
+        }, 1600);
+        say("Скопировано");
+      } else if (!ok) {
+        say("Буфер обмена недоступен — значение выделено, копируй вручную");
+        var src = btn && btn.getAttribute("data-copy") ? $(btn.getAttribute("data-copy")) : null;
+        if (src && src.select) src.select();
+      }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      // writeText без жеста или без разрешения может зависнуть: ждём 700 мс и
+      // уходим в резервный путь, чтобы кнопка всегда давала ответ
+      var settled = false;
+      var finish = function (ok) { if (!settled) { settled = true; done(ok); } };
+      var timer = setTimeout(function () { finish(fallbackCopy(value)); }, 700);
+      navigator.clipboard.writeText(value).then(
+        function () { clearTimeout(timer); finish(true); },
+        function () { clearTimeout(timer); finish(fallbackCopy(value)); }
+      );
+    } else {
+      done(fallbackCopy(value));
+    }
+  }
+  doc.body.addEventListener("click", function (ev) {
+    var el = ev.target;
+    var btn = el && el.closest ? el.closest("[data-copy]") : null;
+    if (!btn) return;
+    var sel = btn.getAttribute("data-copy");
+    var node = sel ? $(sel) : null;
+    var value = "";
+    if (node) value = typeof node.value === "string" && node.value !== "" ? node.value : node.textContent;
+    copyText((value || "").trim(), btn);
+  });
+
+  /* Подтверждение необратимых действий: диалог страницы вместо confirm().
+     htmx 2 шлёт htmx:confirm перед каждым запросом; для hx-confirm в detail
+     лежит question. preventDefault() отменяет запрос (и системный confirm),
+     а продолжение — issueRequest(true) («подтверждение уже пройдено»). */
+  var dlg = $("#confirm"), dlgBody = $("#dlg-body"), dlgOk = $("#dlg-ok"), dlgCancel = $("#dlg-cancel");
+  var pendingAsk = null;
+  doc.body.addEventListener("htmx:confirm", function (ev) {
+    var detail = ev.detail;
+    if (!detail || !detail.question || typeof detail.issueRequest !== "function") return;
+    ev.preventDefault();
+    if (!dlg || typeof dlg.showModal !== "function") {
+      if (window.confirm(detail.question)) detail.issueRequest(true);
+      return;
+    }
+    pendingAsk = detail;
+    if (dlgBody) dlgBody.textContent = detail.question;
+    dlg.showModal();
+  });
+  function finishDialog(ok) {
+    var ask = pendingAsk;
+    pendingAsk = null;
+    if (dlg) dlg.close();
+    if (ask && ok) ask.issueRequest(true);
+  }
+  if (dlgOk) dlgOk.addEventListener("click", function () { finishDialog(true); });
+  if (dlgCancel) dlgCancel.addEventListener("click", function () { finishDialog(false); });
+  if (dlg) {
+    // закрыли без ответа (Escape, клик по фону) — запрос не уходит
+    dlg.addEventListener("close", function () { pendingAsk = null; });
+  }
+
+  /* фильтр соединений: живёт вне опрашиваемого фрагмента, поэтому ввод не
+     затирается очередной пересборкой таблицы */
+  var cfilter = $("#cfilter"), ccounts = $("#ccounts");
+  var cstate = { q: "", dir: "", fresh: false };
+  function rowMatches(tr) {
+    if (cstate.dir && tr.getAttribute("data-dir") !== cstate.dir) return false;
+    if (cstate.fresh) {
+      var age = parseInt(tr.getAttribute("data-age") || "99999", 10);
+      if (age >= 10) return false;
+    }
+    if (cstate.q && (tr.textContent || "").toLowerCase().indexOf(cstate.q) === -1) return false;
+    return true;
+  }
+  function applyFilter() {
+    var rows = $all("#pane table tbody tr");
+    if (!rows.length) {
+      if (ccounts) ccounts.textContent = "";
+      return;
+    }
+    var shown = 0;
+    rows.forEach(function (tr) {
+      var ok = rowMatches(tr);
+      tr.classList.toggle("hidden", !ok);
+      if (ok) shown += 1;
+    });
+    if (ccounts) ccounts.textContent = "показано " + shown + " из " + rows.length;
+  }
+  if (cfilter) {
+    cfilter.addEventListener("input", function () {
+      cstate.q = cfilter.value.trim().toLowerCase();
+      applyFilter();
+    });
+  }
+  var chips = $all("#ctools .chip-btn");
+  chips.forEach(function (chip) {
+    chip.addEventListener("click", function () {
+      cstate.dir = chip.getAttribute("data-dir") || "";
+      cstate.fresh = chip.getAttribute("data-fresh") === "1";
+      if (cstate.fresh) cstate.dir = "";
+      chips.forEach(function (other) {
+        other.setAttribute("aria-pressed", other === chip ? "true" : "false");
+      });
+      applyFilter();
+    });
+  });
+
+  /* после любой пересборки: счётчики, фильтр, тост из сводки */
+  doc.body.addEventListener("htmx:afterSwap", function () {
+    syncCounts();
+    applyFilter();
+    var note = $("#rail [data-toast]");
+    if (note) {
+      say(note.getAttribute("data-toast"));
+      note.parentNode.removeChild(note);
+    }
+  });
+
+  doc.addEventListener("DOMContentLoaded", function () {
+    var start = (location.hash || "").replace(/^#/, "");
+    if (!tabs.some(function (b) { return b.getAttribute("data-tab") === start; })) start = "channels";
+    var btn = tabs.filter(function (b) { return b.getAttribute("data-tab") === start; })[0];
+    if (btn) btn.click();
+    applyFilter();
+  });
+})();"##;
+
+/// Каркас страницы пульта: шапка, сводка состояния (свой опрос), вкладки со
+/// счётчиками, панель фильтров соединений и одна область контента. Каждая
+/// вкладка грузит свой фрагмент, который дальше опрашивает себя сам;
+/// переключение вкладки страницу не перезагружает.
 pub fn page(nonce: &str, ttl_secs: u64) -> String {
     let _ = ttl_secs;
     format!(
@@ -53,108 +294,221 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 <html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="panel-nonce" content="{nonce}">
-<title>vpn-chain — каналы и подключения</title>
+<title>vpn-chain — пульт входа</title>
 <link rel="stylesheet" href="assets/panel.css">
 <script src="assets/htmx.min.js"></script>
 <script>try{{var t=localStorage.getItem("vpn-chain-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}}catch(e){{}}</script>
 </head><body>
+<a class="skip" href="#pane">К содержимому</a>
 <header class="top">
   <div class="brand"><span class="pulse" aria-hidden="true"></span><h1>vpn-chain</h1></div>
+  <span class="top-role">русский вход · пульт наблюдения</span>
   <div class="top-right">
-    <div class="top-meta">русский вход · панель наблюдения</div>
-    <button id="theme-toggle" class="theme-btn" type="button" aria-label="Переключить тему" title="Переключить тему">☾</button>
+    <div class="seg theme-seg" role="group" aria-label="Тема оформления">
+      <button type="button" class="seg-btn" data-theme-set="auto">Авто</button>
+      <button type="button" class="seg-btn" data-theme-set="light">Светлая</button>
+      <button type="button" class="seg-btn" data-theme-set="dark">Тёмная</button>
+    </div>
   </div>
 </header>
-<nav class="tabs" role="tablist">
-  <button class="tab" role="tab" aria-selected="false" data-tab="channels" hx-get="frag/channels" hx-target="#pane" hx-swap="innerHTML">Выходы</button>
-  <button class="tab" role="tab" aria-selected="false" data-tab="pins" hx-get="frag/pins" hx-target="#pane" hx-swap="innerHTML">Пины</button>
-  <button class="tab" role="tab" aria-selected="false" data-tab="users" hx-get="frag/users" hx-target="#pane" hx-swap="innerHTML">Пользователи</button>
-  <button class="tab" role="tab" aria-selected="false" data-tab="conns" hx-get="frag/conns" hx-target="#pane" hx-swap="innerHTML">Подключения</button>
-  <button class="tab" role="tab" aria-selected="false" data-tab="online" hx-get="frag/online" hx-target="#pane" hx-swap="innerHTML">Онлайн</button>
+<div class="rail-host" id="rail" hx-get="frag/rail" hx-trigger="load, every 5s" hx-swap="innerHTML">
+  <div class="rail"><span class="rail-load">сводка загружается…</span></div>
+</div>
+<nav class="tabs" role="tablist" aria-label="Разделы пульта">
+  <button class="tab" role="tab" id="tab-channels" aria-controls="pane" aria-selected="false" data-tab="channels" hx-get="frag/channels" hx-target="#pane" hx-swap="innerHTML">Выходы<span class="tab-n"></span></button>
+  <button class="tab" role="tab" id="tab-pins" aria-controls="pane" aria-selected="false" data-tab="pins" hx-get="frag/pins" hx-target="#pane" hx-swap="innerHTML">Пины<span class="tab-n"></span></button>
+  <button class="tab" role="tab" id="tab-users" aria-controls="pane" aria-selected="false" data-tab="users" hx-get="frag/users" hx-target="#pane" hx-swap="innerHTML">Пользователи<span class="tab-n"></span></button>
+  <button class="tab" role="tab" id="tab-conns" aria-controls="pane" aria-selected="false" data-tab="conns" hx-get="frag/conns" hx-target="#pane" hx-swap="innerHTML">Подключения<span class="tab-n"></span></button>
+  <button class="tab" role="tab" id="tab-online" aria-controls="pane" aria-selected="false" data-tab="online" hx-get="frag/online" hx-target="#pane" hx-swap="innerHTML">Онлайн<span class="tab-n"></span></button>
 </nav>
 <main>
-<div id="pane" class="card"></div>
+  <div class="ctools" id="ctools" hidden>
+    <input class="input search" id="cfilter" type="search" autocomplete="off" spellcheck="false"
+      placeholder="домен, адрес, выход, учётка" aria-label="Фильтр соединений">
+    <div class="chips" role="group" aria-label="Быстрые признаки">
+      <button type="button" class="chip-btn" aria-pressed="true">все</button>
+      <button type="button" class="chip-btn" data-dir="route" aria-pressed="false">через выход</button>
+      <button type="button" class="chip-btn" data-dir="direct" aria-pressed="false">напрямую</button>
+      <button type="button" class="chip-btn" data-dir="dead" aria-pressed="false">отказы</button>
+      <button type="button" class="chip-btn" data-fresh="1" aria-pressed="false">активные</button>
+    </div>
+    <span class="counts" id="ccounts"></span>
+  </div>
+  <div id="pane" class="card"></div>
 </main>
-<noscript><p class="muted">Для автообновления нужен JS (htmx). Обновляйте страницу вручную.</p></noscript>
-<script>
-(function () {{
-  var tabs = Array.prototype.slice.call(document.querySelectorAll(".tab"));
-  function setActive(name) {{
-    tabs.forEach(function (b) {{
-      var on = b.dataset.tab === name;
-      b.classList.toggle("active", on);
-      b.setAttribute("aria-selected", on ? "true" : "false");
-    }});
-  }}
-  tabs.forEach(function (b) {{
-    b.addEventListener("click", function () {{
-      setActive(b.dataset.tab);
-      history.replaceState(null, "", "#" + b.dataset.tab);
-    }});
-  }});
-  // Тема: кнопка в шапке переключает светлую/тёмную и запоминает выбор
-  // (localStorage "vpn-chain-theme"); без выбора тема системная (color-scheme
-  // light dark). Shift+клик сбрасывает выбор — снова как в системе.
-  var themeBtn = document.getElementById("theme-toggle");
-  function systemDark() {{
-    return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  }}
-  function effectiveTheme() {{
-    var t = document.documentElement.getAttribute("data-theme");
-    if (t === "light" || t === "dark") return t;
-    return systemDark() ? "dark" : "light";
-  }}
-  function paintTheme() {{
-    if (!themeBtn) return;
-    var t = effectiveTheme();
-    themeBtn.textContent = t === "dark" ? "☀" : "☾";
-    themeBtn.setAttribute("aria-label", t === "dark" ? "включить светлую тему" : "включить тёмную тему");
-    themeBtn.title = (t === "dark" ? "светлая тема" : "тёмная тема") + " · Shift+клик — как в системе";
-  }}
-  function storeTheme(value) {{
-    try {{
-      if (value) localStorage.setItem("vpn-chain-theme", value);
-      else localStorage.removeItem("vpn-chain-theme");
-    }} catch (e) {{}}
-  }}
-  if (themeBtn) {{
-    themeBtn.addEventListener("click", function (ev) {{
-      if (ev.shiftKey) {{
-        document.documentElement.removeAttribute("data-theme");
-        storeTheme(null);
-      }} else {{
-        var next = effectiveTheme() === "dark" ? "light" : "dark";
-        document.documentElement.setAttribute("data-theme", next);
-        storeTheme(next);
-      }}
-      paintTheme();
-    }});
-  }}
-  if (window.matchMedia) {{
-    var mq = window.matchMedia("(prefers-color-scheme: dark)");
-    if (mq.addEventListener) mq.addEventListener("change", paintTheme);
-  }}
-  // Начальная вкладка: из хэша (#conns) либо «Выходы». Ждём DOMContentLoaded:
-  // htmx (он в <head>) вешает обработчики клика на этом же событии раньше нас,
-  // иначе первый программный клик уходит в пустоту.
-  document.addEventListener("DOMContentLoaded", function () {{
-    paintTheme();
-    var start = (location.hash || "").replace(/^#/, "");
-    if (!tabs.some(function (b) {{ return b.dataset.tab === start; }})) start = "channels";
-    var btn = tabs.filter(function (b) {{ return b.dataset.tab === start; }})[0];
-    if (btn) btn.click();
-  }});
-}})();
-</script>
-</body></html>"##
+<dialog class="dlg" id="confirm" aria-labelledby="dlg-title">
+  <h2 class="dlg-title" id="dlg-title">Подтверждение</h2>
+  <p class="dlg-body" id="dlg-body"></p>
+  <div class="dlg-actions">
+    <button type="button" class="btn ghost" id="dlg-cancel">Отмена</button>
+    <button type="button" class="btn primary" id="dlg-ok">Выполнить</button>
+  </div>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<noscript><p class="muted">Для автообновления и вкладок нужен JS (htmx). Обновляйте страницу вручную.</p></noscript>
+<script>{PAGE_JS}</script>
+</body></html>"##,
+        nonce = nonce,
+        PAGE_JS = PAGE_JS
     )
+}
+
+/// Данные сводки состояния под шапкой.
+#[derive(Debug, Clone, Default)]
+pub struct RailCounts {
+    /// выходов в состоянии
+    pub exits_total: usize,
+    /// выходов хотя бы с одним живым путём
+    pub exits_alive: usize,
+    /// путей (инбаунд-пар) всего
+    pub paths_total: usize,
+    /// путей живых по последним пробам
+    pub paths_alive: usize,
+    /// строк в буфере соединений
+    pub conns: usize,
+    /// онлайн-сессий (xray) или устройств из лога
+    pub online: usize,
+    pub pins: usize,
+    pub users: usize,
+    pub users_off: usize,
+    /// сколько операций не применено к живому входу (None — применение не
+    /// настроено)
+    pub pending: Option<usize>,
+    pub xray_reachable: bool,
+    pub xray_uptime_secs: Option<u64>,
+    pub snapshot_age_secs: Option<u64>,
+    /// возраст снимка, после которого он устарел (из состояния)
+    pub stale_after_secs: u64,
+    /// итоги действий или объяснение недоступности данных
+    pub notes: Vec<(String, bool)>,
+    /// есть свежий снимок (для лампы в шапке)
+    pub live: bool,
+    /// снимок источников собран (без него счётчики только из состояния)
+    pub snapshot_seen: bool,
+}
+
+/// Сводка состояния: счётчики + самое заметное на странице — неприменённые
+/// изменения с кнопкой применения. Обновляется независимо от вкладки.
+pub fn rail_view(rail: &RailCounts) -> String {
+    let xray = if rail.xray_reachable {
+        match rail.xray_uptime_secs {
+            Some(secs) => format!(
+                "<span class=\"pill ok\">xray · аптайм {}</span>",
+                human_duration(secs)
+            ),
+            None => "<span class=\"pill ok\">xray активен</span>".to_string(),
+        }
+    } else {
+        "<span class=\"pill dead\">xray недоступен</span>".to_string()
+    };
+    let snapshot = match rail.snapshot_age_secs {
+        Some(age) if age > rail.stale_after_secs.max(1) => {
+            format!("<span class=\"pill warn\">снимок {age} с назад</span>")
+        }
+        Some(age) => format!("<span class=\"pill ok\">снимок {age} с назад</span>"),
+        None => "<span class=\"pill warn\">перебор молчит (fallback?)</span>".to_string(),
+    };
+    // подписи в именительном: «2/2 выхода живых» ломается на других числах
+    let stats = [
+        (
+            "выходы живые",
+            format!("{}/{}", rail.exits_alive, rail.exits_total),
+            rail.exits_total > 0 && rail.exits_alive < rail.exits_total,
+        ),
+        (
+            "пути живые",
+            format!("{}/{}", rail.paths_alive, rail.paths_total),
+            rail.paths_total > 0 && rail.paths_alive < rail.paths_total,
+        ),
+        ("соединения", rail.conns.to_string(), false),
+        ("пины", rail.pins.to_string(), false),
+        (
+            "учётки",
+            if rail.users_off > 0 {
+                format!("{} ({} выкл)", rail.users, rail.users_off)
+            } else {
+                rail.users.to_string()
+            },
+            false,
+        ),
+    ];
+    let mut out = String::from("<div class=\"rail\"");
+    if rail.live {
+        // счётчики для вкладок — только когда данные действительно есть
+        out.push_str(&format!(
+            " data-live=\"1\" data-n-channels=\"{}\" data-n-pins=\"{}\" \
+             data-n-users=\"{}\" data-n-conns=\"{}\" data-n-online=\"{}\"",
+            rail.exits_total, rail.pins, rail.users, rail.conns, rail.online,
+        ));
+    } else {
+        out.push_str(" data-live=\"0\"");
+    }
+    out.push('>');
+    if !rail.live {
+        out.push_str(
+            "<span class=\"rail-load\">данные не собраны — состояние и снимок не читаются</span>",
+        );
+        out.push_str("</div>");
+        return out;
+    }
+    let lamps = if rail.snapshot_seen {
+        format!("<div class=\"lamps\">{xray}{snapshot}</div>")
+    } else {
+        "<div class=\"lamps\"><span class=\"pill warn\">снимок источников не собран</span></div>"
+            .to_string()
+    };
+    out.push_str(&lamps);
+    out.push_str("<div class=\"stats\">");
+    for (label, value, alert) in stats {
+        let class = if alert { "stat alert" } else { "stat" };
+        out.push_str(&format!(
+            "<span class=\"{class}\"><b>{value}</b><span>{label}</span></span>"
+        ));
+    }
+    out.push_str("</div>");
+    match rail.pending {
+        Some(count) if count > 0 => {
+            out.push_str(&format!(
+                "<div class=\"pending\"><span>⚠ {} не применено к живому входу</span>\
+                 <form method=\"post\" action=\"action/users-apply\" hx-post=\"action/users-apply\" \
+                 hx-target=\"#rail\" hx-swap=\"innerHTML\" \
+                 hx-confirm=\"Применить конфиг? xray и AWG перезапустятся, активные сессии сбросятся (~2 с).\">\
+                 <input type=\"hidden\" name=\"nonce\" value=\"{{nonce}}\">\
+                 <input type=\"hidden\" name=\"from\" value=\"rail\">\
+                 <button type=\"submit\" class=\"btn commit\">Применить к входу</button></form></div>",
+                pending_words(count)
+            ));
+        }
+        Some(_) => out.push_str("<span class=\"rail-note\">конфиг соответствует состоянию</span>"),
+        None => out.push_str(
+            "<span class=\"rail-note\">применение из панели не настроено (--config)</span>",
+        ),
+    }
+    for (note, ok) in &rail.notes {
+        let class = if *ok { "rail-note" } else { "rail-note bad" };
+        let text = escape(note);
+        out.push_str(&format!(
+            "<span class=\"{class}\">{text}</span><span hidden data-toast=\"{text}\"></span>"
+        ));
+    }
+    out.push_str("</div>");
+    out
 }
 
 /// Фрагмент «Каналы»: по выходу — очередь путей, статусы, force, счётчики.
 pub fn channels(snapshot: &PanelStatus, rows: Option<&ExitRow>) -> String {
     let mut out = String::new();
+    // лампы xray и перебора показывает сводка в шапке — здесь они дублем не нужны
     out.push_str("<div class=\"card-title\"><h2>Каналы выхода</h2>");
-    out.push_str(&status_pills(snapshot));
+    out.push_str(&format!(
+        "<span class=\"meta\">выходы: {} · пути: {}</span>",
+        snapshot.exits.len(),
+        snapshot
+            .exits
+            .iter()
+            .map(|exit| exit.channels.len())
+            .sum::<usize>()
+    ));
     out.push_str("</div>");
     let exits: Vec<&ExitRow> = match rows {
         Some(one) => vec![one],
@@ -183,31 +537,6 @@ fn ttl_ms_secs(ttl_secs: u64) -> u64 {
     ttl_secs.max(1).saturating_mul(1000)
 }
 
-fn status_pills(snapshot: &PanelStatus) -> String {
-    let xray = if snapshot.xray_reachable {
-        match snapshot.xray_uptime_secs {
-            Some(secs) => format!(
-                "<span class=\"pill ok\">xray активен · аптайм {}</span>",
-                human_duration(secs)
-            ),
-            None => "<span class=\"pill ok\">xray активен</span>".to_string(),
-        }
-    } else {
-        "<span class=\"pill dead\">xray недоступен</span>".to_string()
-    };
-    let stale = snapshot.panel.stale_after_secs;
-    let controller = match snapshot.snapshot_age_secs {
-        Some(age) if age > stale => {
-            format!("<span class=\"pill warn\">снимок перебора устарел: {age} с назад</span>")
-        }
-        Some(age) => format!("<span class=\"pill ok\">снимок перебора: {age} с назад</span>"),
-        None => {
-            "<span class=\"pill warn\">снимка перебора нет (служба fallback?)</span>".to_string()
-        }
-    };
-    format!("<div class=\"pills\">{xray}{controller}</div>")
-}
-
 fn exit_block(snapshot: &PanelStatus, exit: &ExitRow) -> String {
     let is_global = exit.exit.is_none();
     let name = exit.exit.as_deref().unwrap_or("bal-auto");
@@ -219,6 +548,7 @@ fn exit_block(snapshot: &PanelStatus, exit: &ExitRow) -> String {
     out.push_str("<div class=\"exit\">");
     out.push_str("<div class=\"exit-head\"><div class=\"exit-title\">");
     out.push_str(&format!("<h3>{}</h3>", escape(&title)));
+    out.push_str(&exit_queue(exit));
     out.push_str(&format!(
         "<span class=\"bal\">{}</span>",
         escape(&exit.balancer)
@@ -258,6 +588,35 @@ fn exit_block(snapshot: &PanelStatus, exit: &ExitRow) -> String {
         out.push_str(&channel_row_html(snapshot, channel));
     }
     out.push_str("</tbody></table></div></div>");
+    out
+}
+
+/// Очередь путей выхода: живой шаг подсвечен, выбранный обведён, мёртвый
+/// зачёркнут. Это диаграмма перебора, а не список: оператору видно, каким шагом
+/// выход держится и что за ним стоит.
+fn exit_queue(exit: &ExitRow) -> String {
+    if exit.channels.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<span class=\"queue\" aria-label=\"очередь путей\">");
+    for channel in &exit.channels {
+        let mut class = String::from("step");
+        if channel.probed && channel.alive {
+            class.push_str(" live");
+        }
+        if channel.selected {
+            class.push_str(" sel");
+        }
+        if !channel.candidate || (channel.probed && !channel.alive) {
+            class.push_str(" off");
+        }
+        out.push_str(&format!(
+            "<span class=\"{class}\" title=\"{}\">{}</span>",
+            escape(&channel.tag),
+            channel.kind.suffix()
+        ));
+    }
+    out.push_str("</span>");
     out
 }
 
@@ -387,7 +746,9 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
     }
     if rows.is_empty() {
         out.push_str(
-            "<p class=\"muted\">Записей нет: соединений не было или лог только что ротирован.</p>",
+            "<div class=\"empty\"><h3>Записей нет</h3><p>Соединений не было или access-лог \
+             только что ротирован. Новая строка появится здесь в течение секунды после \
+             первого запроса клиента.</p></div>",
         );
         return pane("frag/conns", ttl_ms(snapshot) / 2, &out);
     }
@@ -395,13 +756,10 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
     for row in rows {
         let age = human_age(snapshot.generated_at_ms, row.last_seen_ms);
         // подсветка: строка жила меньше 10 с — видно, что список живой
-        let fresh = if snapshot.generated_at_ms.saturating_sub(row.last_seen_ms) < 10_000 {
-            " fresh"
-        } else {
-            ""
-        };
+        let age_secs = snapshot.generated_at_ms.saturating_sub(row.last_seen_ms) / 1000;
+        let fresh = if age_secs < 10 { " fresh" } else { "" };
         out.push_str(&format!(
-            "<tr class=\"{row_class}{fresh}\"><td class=\"when\" title=\"первое соединение: {first}\"><b>{clock}</b><span class=\"muted small\"> {age}</span></td>\
+            "<tr class=\"{row_class}{fresh}\" data-dir=\"{dir}\" data-age=\"{age_secs}\"><td class=\"when\" title=\"первое соединение: {first}\"><b>{clock}</b><span class=\"muted small\"> {age}</span></td>\
              <td><code class=\"src\">{from}</code></td>\
              <td><span class=\"chip proto proto-{proto}\">{proto}</span></td>\
              <td><code class=\"dst\">{dst}</code></td>\
@@ -409,6 +767,8 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
              <td>{user}</td>\
              <td class=\"num\">{count}</td></tr>",
             row_class = if row.accepted { "ok-row" } else { "dead-row" },
+            dir = direction_kind(snapshot, row),
+            age_secs = age_secs,
             fresh = fresh,
             first = format_hms(row.first_seen_ms, snapshot.local_offset_secs),
             clock = format_clock(row.last_seen_ms, snapshot.local_offset_secs),
@@ -423,6 +783,30 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
     }
     out.push_str("</tbody></table></div>");
     pane("frag/conns", ttl_ms(snapshot) / 2, &out)
+}
+
+/// Класс направления для фильтра списка (`data-dir`): напрямую / через выход /
+/// отказ или блокировка / неизвестно.
+fn direction_kind(snapshot: &PanelStatus, row: &ConnRow) -> &'static str {
+    let Some(outbound) = row.outbound.as_deref() else {
+        return if row.accepted { "unknown" } else { "dead" };
+    };
+    match outbound {
+        "direct" | "dns" => "direct",
+        "block" => "dead",
+        "api" => "unknown",
+        other => {
+            let route = snapshot
+                .exits
+                .iter()
+                .any(|exit| exit.channels.iter().any(|c| c.tag == other));
+            if route {
+                "route"
+            } else {
+                "unknown"
+            }
+        }
+    }
 }
 
 /// Куда ушёл запрос: выход+путь / напрямую / заблокирован / неизвестный тег.
@@ -500,11 +884,10 @@ pub fn pins_view(
         ));
     }
     out.push_str(
-        "<p class=\"muted small\">Домен или суффикс: без префикса добавляется <code>domain:</code> \
-         (домен и поддомены). Явные префиксы xray — <code>full:</code>, <code>keyword:</code>, \
-         <code>regexp:</code> — сохраняются как есть. Выход пина меняется в его строке \
-         (список выходов) — это одна замена routing. Пин применяется к правилам роутинга \
-         живьём (<code>xray api adrules</code>), без перезапуска xray.</p>",
+        "<p class=\"hint\">Выход пина меняется прямо в его строке — это одна замена routing, \
+         живьём через <code>xray api adrules</code>, без перезапуска xray.          <details><summary>форматы адресов</summary>Домен или суффикс: без префикса добавляется \
+         <code>domain:</code> (домен и поддомены). Явные префиксы xray — <code>full:</code>, \
+         <code>keyword:</code>, <code>regexp:</code> — сохраняются как есть.</details></p>",
     );
     // Форма закрепления нового домена за выходом.
     out.push_str(
@@ -529,16 +912,21 @@ pub fn pins_view(
         "</select><button type=\"submit\" class=\"btn primary\">Закрепить</button></form>",
     );
     if pins.is_empty() {
-        out.push_str("<p class=\"muted\">Пинов нет: ни один домен не закреплён за выходом.</p>");
+        out.push_str(
+            "<div class=\"empty\"><h3>Пинов нет</h3><p>Ни один домен не закреплён за \
+             выходом: адрес уходит по спискам и selection-логике перебора. Закрепи адрес \
+             формой выше — правило появится в routing живьём, без перезапуска xray.</p></div>",
+        );
         return pane_static(&out);
     }
     out.push_str(
-        "<div class=\"scroll\"><table class=\"pins\"><thead><tr><th>домен</th><th>выход</th>\
-         <th class=\"num\">снять</th></tr></thead><tbody>",
+        "<div class=\"scroll\"><table class=\"pins\"><thead><tr><th>домен → выход</th>\
+         <th>выход</th><th class=\"num\">действие</th></tr></thead><tbody>",
     );
     for pin in pins {
         out.push_str(&format!(
-            "<tr><td class=\"pin-domain\"><code>{domain}</code></td>\
+            "<tr><td class=\"pin-domain\"><code>{domain}</code><span class=\"wire\" aria-hidden=\"true\">\
+             <i class=\"w-node\"></i><i class=\"w-line\"></i><i class=\"w-arrow\">▶</i></span></td>\
              <td>{exit_form}</td>\
              <td class=\"num\"><form method=\"post\" action=\"action/pin-remove\" \
              hx-post=\"action/pin-remove\" hx-target=\"#pane\" hx-swap=\"innerHTML\">\
@@ -613,22 +1001,31 @@ maxlength="64" autocomplete="off" spellcheck="false" aria-label="публичн�
 <button type="submit" class="btn primary"{disabled}>Добавить</button></form>"##,
     ));
     if users.is_empty() {
-        out.push_str(r##"<p class="muted">Учётных записей нет.</p>"##);
+        out.push_str(
+            r##"<div class="empty"><h3>Учётных записей нет</h3>
+<p>Ни одно устройство не заведено на этот вход. Добавь первую учётку формой выше —
+identity (Reality UUID и пара AWG-ключей) сгенерируются на сервере, приватный ключ
+клиента в состояние не попадает.</p>
+<code>vpn-chain user add &lt;имя&gt;</code></div>"##,
+        );
         return pane_static(&out);
     }
     out.push_str(
         r##"<div class="scroll"><table class="users"><thead><tr><th class="num">id</th>
 <th>имя</th><th>статус</th><th>адрес AWG</th><th>Reality</th><th>подписка</th>
-<th class="num">удалить</th></tr></thead><tbody>"##,
+<th>действие</th></tr></thead><tbody>"##,
     );
     for user in users {
         out.push_str(&users_row(user));
     }
     out.push_str("</tbody></table></div>");
+    // блок параметров — под таблицей, во всю ширину: ссылка vless и конфиг AWG
+    // длинные, в колонке таблицы их не прочитать
+    out.push_str(r##"<div class="passcard" id="user-params"></div>"##);
     out.push_str(
         r##"<p class="muted small">Готовый конфиг AmneziaWG с ключом, сгенерированным на сервере, 
 выдаёт только CLI (<code>vpn-chain awg client</code>) — это ротация identity. 
-Правки ниже меняют <code>state.json</code>; к живому входу они применяются кнопкой выше.</p>"##,
+Правки выше меняют <code>state.json</code>; к живому входу они применяются кнопкой «Применить к входу».</p>"##,
     );
     pane_static(&out)
 }
@@ -638,21 +1035,19 @@ maxlength="64" autocomplete="off" spellcheck="false" aria-label="публичн�
 fn users_pending(panel: &UsersPanel) -> String {
     match panel.pending {
         Some(count) if count > 0 => {
-            let mut out = format!(
-                r##"<p class="notice warn">⚠ {} не применено к живому входу: xray и AWG работают 
-со старым набором учётных записей.</p>"##,
-                pending_words(count)
-            );
+            let mut out = String::new();
             if panel.apply_enabled {
-                out.push_str(
+                out.push_str(&format!(
                     r##"<form class="pin-form" method="post" action="action/users-apply" 
 hx-post="action/users-apply" hx-target="#pane" hx-swap="innerHTML" 
 hx-confirm="Применить конфиг? Активные сессии будут сброшены (~2 с).">
-<input type="hidden" name="nonce" value="{nonce}">
-<button type="submit" class="btn primary">Применить к входу</button>
-<span class="muted small">рендер → <code>xray run -test</code> → замена файла → 
-рестарт юнита → <code>awg apply</code></span></form>"##,
-                );
+<input type="hidden" name="nonce" value="{{nonce}}">
+<button type="submit" class="btn commit">Применить к входу</button>
+<span class="muted small">⚠ не применено к живому входу: {} · рендер → 
+<code>xray run -test</code> → замена файла → рестарт юнита → <code>awg apply</code>. 
+Активные сессии сбросятся (~2 с).</span></form>"##,
+                    pending_words(count)
+                ));
             }
             out
         }
@@ -709,25 +1104,25 @@ hx-target="#pane" hx-swap="innerHTML">
 <td><code>user-{id}-reality</code><div class="tag"><code>{uuid}</code></div></td>
 <td>{sub}
 <form class="inline" method="post" action="action/user-sub" hx-post="action/user-sub" 
-hx-target="#up-{id}" hx-swap="innerHTML">
+hx-target="#user-params" hx-swap="innerHTML show:#user-params:top">
 <input type="hidden" name="nonce" value="{{nonce}}">
 <input type="hidden" name="user" value="{id}">
 <button type="submit" class="btn ghost">подписка</button></form>
 <form class="inline" method="post" action="action/user-token-reset" 
-hx-post="action/user-token-reset" hx-target="#up-{id}" hx-swap="innerHTML">
+hx-post="action/user-token-reset" hx-target="#user-params" 
+hx-swap="innerHTML show:#user-params:top">
 <input type="hidden" name="nonce" value="{{nonce}}">
 <input type="hidden" name="user" value="{id}">
 <button type="submit" class="btn ghost" title="старый URL перестанет работать">новый токен</button></form></td>
-<td class="num"><form class="inline" method="post" action="action/user-remove" 
+<td class="actions">
+<button type="button" class="btn ghost" hx-get="frag/user-params?user={id}" 
+hx-target="#user-params" hx-swap="innerHTML show:#user-params:top">параметры</button>
+<form class="inline" method="post" action="action/user-remove" 
 hx-post="action/user-remove" hx-target="#pane" hx-swap="innerHTML" 
 hx-confirm="Удалить учётку {name}? Выданные ссылки перестанут работать.">
 <input type="hidden" name="nonce" value="{{nonce}}">
 <input type="hidden" name="user" value="{id}">
-<button type="submit" class="btn ghost danger" title="Удалить учётку">×</button></form></td></tr>
-<tr class="params-row"><td colspan="7">
-<button type="button" class="link-btn" hx-get="frag/user-params?user={id}" 
-hx-target="#up-{id}" hx-swap="innerHTML">параметры подключения</button>
-<div class="uparams" id="up-{id}"></div></td></tr>"##,
+<button type="submit" class="btn ghost danger" title="Удалить учётку {name}">×</button></form></td></tr>"##,
         rename = user_rename_form(user),
         addr = escape(&user.awg_address.to_string()),
         uuid = escape(&short_uuid(&user.reality_uuid)),
@@ -776,6 +1171,7 @@ pub fn user_params(
         r##"<div class="card-title small"><h3>Параметры подключения · {}</h3></div>"##,
         escape(&user.name)
     );
+    let uid = user.id;
     if let Some(note) = note {
         out.push_str(&format!(
             r##"<p class="notice warn">⚠ {}</p>"##,
@@ -784,23 +1180,33 @@ pub fn user_params(
     }
     if let Some(link) = link {
         out.push_str(
-            r##"<p class="muted small">VLESS + Reality (вставить в клиент как ссылку):</p>"##,
+            r##"<span class="plabel">VLESS + Reality — вставить в клиент как ссылку</span>"##,
         );
-        out.push_str(&textarea(link, 3, "ссылка vless"));
+        out.push_str(&textarea(
+            link,
+            3,
+            "ссылка vless",
+            &format!("u-{uid}-vless"),
+        ));
     }
     if let Some(awg) = awg {
-        out.push_str(r##"<p class="muted small">AmneziaWG 3.1 (ключи генерирует клиент):</p>"##);
-        out.push_str(&textarea(awg, 9, "параметры AWG"));
+        out.push_str(r##"<span class="plabel">AmneziaWG 3.1 — ключи генерирует клиент</span>"##);
+        out.push_str(&textarea(awg, 9, "параметры AWG", &format!("u-{uid}-awg")));
     }
     match sub_url {
         Some(url) => {
             out.push_str(
-                r##"<p class="muted small">Ссылка-подписка (отдаёт то же, отзывается
-                 «новым токеном»):</p>"##,
+                r##"<span class="plabel">Ссылка-подписка — отдаёт то же самое, отзывается
+                 «новым токеном»</span>"##,
             );
-            out.push_str(&textarea(url, 1, "URL подписки"));
+            out.push_str(&textarea(url, 1, "URL подписки", &format!("u-{uid}-sub")));
             if let Some(text) = sub_text {
-                out.push_str(&textarea(text, 12, "текст подписки"));
+                out.push_str(&textarea(
+                    text,
+                    12,
+                    "текст подписки",
+                    &format!("u-{uid}-subtext"),
+                ));
             }
         }
         None => out.push_str(
@@ -811,12 +1217,18 @@ pub fn user_params(
     out
 }
 
-/// Readonly-поле для копирования: выделяется кликом, JS не нужен.
-fn textarea(value: &str, rows: u32, label: &str) -> String {
+/// Readonly-поле для копирования: выделяется кликом, кнопка «Скопировать»
+/// берёт значение прямо со страницы (без запроса к серверу).
+fn textarea(value: &str, rows: u32, label: &str, id: &str) -> String {
     format!(
-        r##"<textarea class="copy" rows="{rows}" readonly spellcheck="false" 
-aria-label="{label}">{}</textarea>"##,
-        escape(value),
+        r##"<div class="copywrap">
+<textarea class="copy" id="{id}" rows="{rows}" readonly spellcheck="false" 
+aria-label="{label}">{value}</textarea>
+<button type="button" class="btn ghost" data-copy="#{id}">Скопировать</button></div>"##,
+        value = escape(value),
+        id = escape(id),
+        rows = rows,
+        label = escape(label),
     )
 }
 
@@ -943,9 +1355,16 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
         out.push_str("<p class=\"muted\">Онлайн-сессий не видно (нет данных API и лога).</p>");
     }
     if !snapshot.api_errors.is_empty() {
-        out.push_str("<p class=\"muted small\">");
-        for error in snapshot.api_errors.iter().take(4) {
-            out.push_str(&format!("{}<br>", escape(error)));
+        // одинаковые ошибки API повторяются на каждый вызов — показываем по разу
+        let mut seen: Vec<&str> = Vec::new();
+        for error in &snapshot.api_errors {
+            if !seen.contains(&error.as_str()) {
+                seen.push(error);
+            }
+        }
+        out.push_str("<p class=\"muted small\">служебные ошибки: ");
+        for error in seen.iter().take(3) {
+            out.push_str(&format!("{} · ", escape(error)));
         }
         out.push_str("</p>");
     }
@@ -1113,6 +1532,10 @@ mod tests {
             !html.contains("user-1-reality</code>"),
             "email показан целиком"
         );
+        // признаки направления и возраста — по ним работает фильтр вкладки
+        assert!(html.contains("data-dir=\"direct\""), "{html}");
+        assert!(html.contains("data-dir=\"route\"") || html.contains("data-dir=\"dead\""));
+        assert!(html.contains("data-age=\""), "нет возраста строки");
         assert!(html.contains("user-1…lity"), "{html}");
         // счётчик нераспознанных строк и путь источника
         assert!(html.contains("нераспознанных строк лога: 3"));
@@ -1306,16 +1729,20 @@ mod tests {
         assert!(!pi.contains("every "));
     }
 
-    /// Кнопка явной смены темы: по умолчанию системная (color-scheme
-    /// light dark + light-dark()), выбор хранится в localStorage; медиа-запроса
-    /// prefers-color-scheme в CSS больше нет — за него отвечает color-scheme.
+    /// Тема — трёхпозиционный сегмент (Авто/Светлая/Тёмная): авто = системная
+    /// (color-scheme light dark + light-dark()), выбор хранится в
+    /// localStorage. Медиа-запроса prefers-color-scheme в CSS нет.
     #[test]
-    fn page_has_theme_toggle() {
+    fn page_has_theme_control() {
         let html = page("nonce123", 2);
-        assert!(html.contains("id=\"theme-toggle\""));
-        assert!(html.contains("class=\"theme-btn\""));
+        assert!(html.contains("theme-seg"), "нет переключателя темы: {html}");
+        for mode in ["auto", "light", "dark"] {
+            assert!(
+                html.contains(&format!("data-theme-set=\"{mode}\"")),
+                "нет режима {mode}: {html}"
+            );
+        }
         assert!(html.contains("vpn-chain-theme"));
-        assert!(html.contains("data-theme"));
         // ранний скрипт в <head> ставит тему до отрисовки (без мигания)
         let head_end = html.find("</head>").unwrap();
         let head = &html[..head_end];
@@ -1323,13 +1750,158 @@ mod tests {
             head.contains("localStorage.getItem(\"vpn-chain-theme\")"),
             "тема должна ставиться в <head>: {head}"
         );
-        // Shift+клик сбрасывает выбор к системной теме
-        assert!(html.contains("ev.shiftKey"));
         assert!(PANEL_CSS.contains("light-dark("));
         assert!(PANEL_CSS.contains(":root[data-theme=\"light\"]"));
         assert!(PANEL_CSS.contains(":root[data-theme=\"dark\"]"));
         assert!(!PANEL_CSS.contains("@media (prefers-color-scheme"));
-        assert!(PANEL_CSS.contains(".theme-btn"));
+    }
+
+    /// Каркас пульта: сводка со своим опросом, диалог подтверждения, панель
+    /// фильтров соединений, роли табов, тост, доступность.
+    #[test]
+    fn page_has_rail_dialog_filters_and_tab_roles() {
+        let html = page("n", 2);
+        assert!(
+            html.contains("hx-get=\"frag/rail\""),
+            "сводка не опрашивается"
+        );
+        assert!(html.contains("id=\"rail\""));
+        assert!(html.contains("id=\"confirm\""), "нет диалога подтверждения");
+        assert!(html.contains("id=\"cfilter\""), "нет фильтра соединений");
+        assert!(
+            html.contains("id=\"ctools\" hidden"),
+            "фильтр скрыт до вкладки"
+        );
+        assert!(html.contains("role=\"tablist\""));
+        assert_eq!(html.matches("aria-controls=\"pane\"").count(), 5, "{html}");
+        assert!(html.contains("role=\"status\""), "нет живого тоста");
+        // необратимые действия подтверждает диалог страницы, а не confirm()
+        assert!(PAGE_JS.contains("htmx:confirm"), "диалог не перехватывает");
+        assert!(PANEL_CSS.contains("prefers-reduced-motion"));
+        assert!(PANEL_CSS.contains(":focus-visible"));
+        assert!(PANEL_CSS.contains("class=\"skip\"") || PANEL_CSS.contains(".skip"));
+    }
+
+    /// Сводка: счётчики для вкладок, самое заметное — неприменённое, и носитель
+    /// страницы в форме применения.
+    #[test]
+    fn rail_shows_counts_and_pending_cta() {
+        let base = RailCounts {
+            exits_total: 2,
+            exits_alive: 1,
+            paths_total: 4,
+            paths_alive: 3,
+            conns: 14,
+            online: 1,
+            pins: 33,
+            users: 3,
+            users_off: 1,
+            pending: Some(2),
+            xray_reachable: true,
+            xray_uptime_secs: Some(7200),
+            snapshot_age_secs: Some(3),
+            stale_after_secs: 30,
+            notes: Vec::new(),
+            live: true,
+            snapshot_seen: true,
+        };
+        let html = rail_view(&base);
+        assert!(html.contains("data-n-pins=\"33\""), "{html}");
+        assert!(html.contains("data-n-conns=\"14\""));
+        assert!(html.contains("data-n-online=\"1\""));
+        assert!(html.contains("1/2"), "нет живых выходов: {html}");
+        assert!(html.contains("2 изменения не применено"), "{html}");
+        assert!(html.contains("Применить к входу"));
+        assert!(html.contains("action=\"action/users-apply\""));
+        assert!(html.contains("hx-confirm="), "применение без подтверждения");
+        assert!(html.contains("value=\"{nonce}\""), "потерян носитель");
+        assert!(html.contains("data-live=\"1\""));
+        assert!(html.contains("аптайм"), "{html}");
+
+        // применение не настроено — кнопки нет, объяснение есть
+        let none = RailCounts {
+            pending: None,
+            ..base
+        };
+        let html = rail_view(&none);
+        assert!(!html.contains("Применить к входу"), "{html}");
+        assert!(html.contains("не настроено"));
+
+        // всё применено — CTA гаснет
+        let ok = RailCounts {
+            pending: Some(0),
+            ..none.clone()
+        };
+        assert!(rail_view(&ok).contains("конфиг соответствует состоянию"));
+
+        // итог действия из сводки уезжает в тост
+        let noted = RailCounts {
+            notes: vec![("конфиг применён".to_string(), true)],
+            ..ok.clone()
+        };
+        let noted = rail_view(&noted);
+        assert!(noted.contains("data-toast=\"конфиг применён\""), "{noted}");
+    }
+
+    /// Без данных сводка не врёт: чисел нет, есть объяснение, CTA нет.
+    #[test]
+    fn rail_without_data_explains_itself() {
+        let dead = RailCounts {
+            live: false,
+            ..Default::default()
+        };
+        let html = rail_view(&dead);
+        assert!(html.contains("данные не собраны"), "{html}");
+        assert!(html.contains("data-live=\"0\""));
+        assert!(!html.contains("Применить к входу"));
+        assert!(
+            !html.contains("data-n-pins=\"0\""),
+            "нули вместо данных: {html}"
+        );
+
+        // состояние читается, снимка нет — счётчики есть, лампы предупреждают
+        let partial = RailCounts {
+            live: true,
+            snapshot_seen: false,
+            users: 2,
+            pins: 5,
+            pending: Some(1),
+            ..Default::default()
+        };
+        let html = rail_view(&partial);
+        assert!(html.contains("data-n-users=\"2\""), "{html}");
+        assert!(html.contains("снимок источников не собран"));
+        assert!(html.contains("Применить к входу"));
+    }
+
+    /// Параметры учётки отдаются копируемыми блоками.
+    #[test]
+    fn user_params_blocks_are_copyable() {
+        use crate::state::User;
+        let user = User {
+            id: 7,
+            name: "телефон".to_string(),
+            enabled: true,
+            reality_uuid: "aaaa1111-2222-3333-4444-555566667777".to_string(),
+            awg_public_key: "key=".to_string(),
+            awg_address: "10.9.0.9".parse().unwrap(),
+            sub_token: Some("t".repeat(32)),
+        };
+        let html = user_params(
+            &user,
+            Some("vless://aaaa@example.com:443"),
+            Some("[Interface]"),
+            Some("https://example/sub/t"),
+            None,
+            None,
+        );
+        assert!(html.contains("data-copy=\"#u-7-vless\""), "{html}");
+        assert!(html.contains("data-copy=\"#u-7-sub\""));
+        assert!(html.contains("id=\"u-7-awg\""));
+        assert!(html.contains("Скопировать"));
+        // приватных ключей тут нет
+        assert!(!html.contains("PrivateKey"));
+        assert!(!html.contains("secretkey"));
     }
 
     /// Вкладка «Пины»: форма закрепления, список с удалением, уведомления,
@@ -1369,6 +1941,11 @@ mod tests {
         assert!(html.contains("value=\"{nonce}\""));
         // строка пина: домен, выход, форма снятия
         assert!(html.contains("domain:chatgpt.com"));
+        // диаграмма маршрута адрес → выход
+        assert!(
+            html.contains("class=\"wire\""),
+            "нет диаграммы маршрута: {html}"
+        );
         assert!(html.contains("action=\"action/pin-remove\""));
         assert!(html.contains("name=\"domain\" value=\"domain:chatgpt.com\""));
         // смена выхода в строке: select с выходами, отправка по change
