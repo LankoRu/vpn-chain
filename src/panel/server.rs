@@ -741,17 +741,23 @@ fn user_params_reply(
     });
     // Текст подписки показываем только сразу после выпуска/ротации токена:
     // именно его отдаёт GET /sub/<token>, и оператор видит совпадение.
-    let sub_text = match (include_sub_text, user.sub_token.as_deref()) {
-        (true, _) => crate::users::subscription_text(state, user).ok(),
-        _ => None,
-    };
-    let sub = match (&sub_url, &sub_text) {
-        (Some(url), Some(text)) => Some((url.as_str(), text.as_str())),
-        _ => None,
+    // Текст подписки — только сразу после выпуска/ротации: именно его отдаёт
+    // GET /sub/<token>, и оператор видит совпадение без выхода наружу.
+    let sub_text = if include_sub_text {
+        crate::users::subscription_text(state, user).ok()
+    } else {
+        None
     };
     Reply::html(
         200,
-        html::user_params(user, link.as_deref(), awg.as_deref(), sub, note.as_deref()),
+        html::user_params(
+            user,
+            link.as_deref(),
+            awg.as_deref(),
+            sub_url.as_deref(),
+            sub_text.as_deref(),
+            note.as_deref(),
+        ),
     )
 }
 
@@ -1883,6 +1889,21 @@ mod tests {
             reply.body.contains(&body),
             "текст подписки разошёлся с /sub"
         );
+        // повторное чтение параметров уже показывает URL (токен есть), но не
+        // текст подписки — он выдаётся вместе с выпуском/ротацией
+        let again = route_ctx(
+            "GET",
+            "/frag/user-params?user=1",
+            "",
+            &shared,
+            &users_applier(&temp.path),
+            &temp.path,
+            &ctx,
+        );
+        assert!(again.body.contains(&format!("ctl-sub/{token}")));
+        assert!(!again.body.contains("aria-label=\"текст подписки\""));
+        assert!(!again.body.contains("Подписка не выпускалась"));
+
         // выдача токена — не изменение конфига: признак «не применено» не вырос
         assert_eq!(shared.pending_ops(true), Some(0));
 

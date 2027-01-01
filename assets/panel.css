@@ -516,7 +516,21 @@ form.inline input[type="text"] {
   width: 11ch;
 }
 .rename { margin-left: 0.35rem; }
-tr.params-row td { padding-top: 0.15rem; background: var(--card-2); }
+tr.params-row td { padding-top: 0.2rem; background: var(--card-2); }
+/* «параметры подключения» — текстовая ссылка, а не кнопка-заголовок */
+.link-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link-btn:hover { filter: brightness(1.15); }
 .uparams:empty { display: none; }
 .uparams { margin-top: 0.35rem; }
 .uparams h3 { margin: 0 0 0.2rem; font-size: 0.78rem; }
