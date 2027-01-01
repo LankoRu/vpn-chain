@@ -20,7 +20,7 @@
 //! поэтому строки api-инбаунда в список не попадают: иначе опрос панели забил
 //! бы его своим шумом.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -46,13 +46,10 @@ pub struct AccessEntry {
     pub email: Option<String>,
 }
 
-/// Запись бегущего списка: соединение, агрегированное по ключу.
+/// Одно событие подключения из access-лога.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnRow {
-    pub first_seen_ms: u64,
-    pub last_seen_ms: u64,
-    /// Сколько строк слилось в эту запись (UDP-сессии, переподключения).
-    pub count: u64,
+    pub at_ms: u64,
     pub from: String,
     pub target: String,
     pub inbound: Option<String>,
@@ -87,24 +84,11 @@ impl ConnRow {
     }
 }
 
-/// Ключ агрегации: устройство (без эфемерного порта) + назначение + путь.
-/// Порт в `from` у каждого соединения свой, поэтому ключ строится по IP:
-/// иначе переподключения одного клиента заполняли бы список дублями.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RowKey {
-    from: String,
-    target: String,
-    inbound: Option<String>,
-    outbound: Option<String>,
-    accepted: bool,
-}
-
-/// Кольцо последних подключений с дедупликацией повторов.
+/// Кольцо последних событий подключений.
 #[derive(Debug, Clone)]
 pub struct ConnectionRing {
     capacity: usize,
-    order: VecDeque<RowKey>,
-    rows: HashMap<RowKey, ConnRow>,
+    rows: VecDeque<ConnRow>,
     /// Сколько строк лога не распознано (индикатор на экране).
     pub skipped: u64,
     /// Сколько строк — пробы контроллера перебора (в список не попадают).
@@ -117,8 +101,7 @@ impl ConnectionRing {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            order: VecDeque::new(),
-            rows: HashMap::new(),
+            rows: VecDeque::new(),
             skipped: 0,
             probes: 0,
             parsed: 0,
@@ -137,61 +120,33 @@ impl ConnectionRing {
             self.probes += 1;
             return;
         }
-        let key = RowKey {
-            from: source_host(&entry.from).to_string(),
+        if self.rows.len() == self.capacity {
+            self.rows.pop_front();
+        }
+        self.rows.push_back(ConnRow {
+            at_ms: entry.at_ms,
+            from: entry.from.clone(),
             target: entry.target.clone(),
             inbound: entry.inbound.clone(),
             outbound: entry.outbound.clone(),
             accepted: entry.accepted,
-        };
-        match self.rows.get_mut(&key) {
-            Some(row) => {
-                row.count += 1;
-                row.last_seen_ms = entry.at_ms;
-                if entry.email.is_some() {
-                    row.email = entry.email.clone();
-                }
-            }
-            None => {
-                self.rows.insert(
-                    key.clone(),
-                    ConnRow {
-                        first_seen_ms: entry.at_ms,
-                        last_seen_ms: entry.at_ms,
-                        count: 1,
-                        from: entry.from.clone(),
-                        target: entry.target.clone(),
-                        inbound: entry.inbound.clone(),
-                        outbound: entry.outbound.clone(),
-                        accepted: entry.accepted,
-                        email: entry.email.clone(),
-                    },
-                );
-                self.order.push_back(key);
-                while self.order.len() > self.capacity {
-                    if let Some(old) = self.order.pop_front() {
-                        self.rows.remove(&old);
-                    }
-                }
-            }
-        }
+            email: entry.email.clone(),
+        });
     }
 
-    /// Записи от новых к старым.
-    /// Записи от новых к старым — по последней активности, а не по первому
-    /// появлению: соединение с повторами должно оставаться наверху списка.
+    /// Записи от новых к старым; при равном времени — последние поступившие первыми.
     pub fn rows(&self) -> Vec<&ConnRow> {
-        let mut rows: Vec<&ConnRow> = self.order.iter().filter_map(|k| self.rows.get(k)).collect();
-        rows.sort_by_key(|row| std::cmp::Reverse((row.last_seen_ms, row.first_seen_ms)));
+        let mut rows: Vec<_> = self.rows.iter().rev().collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.at_ms));
         rows
     }
 
     pub fn len(&self) -> usize {
-        self.order.len()
+        self.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.rows.is_empty()
     }
 }
 
@@ -754,7 +709,7 @@ mod tests {
             entries[7].reason.as_deref(),
             Some("proxy/socks: no matching auth method")
         );
-        // повторная строка того же соединения (другой порт источника)
+        // отдельное соединение с тем же назначением (другой порт источника)
         assert_eq!(entries[5].target, "tcp:example.org:80");
         // после закрывающей скобки ничего не осталось: ложной причины нет
         assert_eq!(entries[0].reason, None);
@@ -857,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn ring_merges_repeats_and_drops_api_noise() {
+    fn ring_keeps_fixture_events_and_drops_api_noise() {
         let text = fixture("access.log");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 10);
@@ -869,30 +824,49 @@ mod tests {
         }
         assert_eq!(ring.parsed, 10);
         assert_eq!(ring.skipped, 0);
-        // api-шум отброшен, повторы одного устройства с одинаковой целью слились
-        assert_eq!(ring.len(), 4);
+        // Служебная строка отброшена, остальные хранятся отдельно.
+        assert_eq!(ring.len(), 9);
         let rows = ring.rows();
-        let example = rows
+        let example: Vec<_> = rows
             .iter()
-            .find(|r| r.target == "tcp:example.org:80")
-            .expect("example.org в списке");
-        assert_eq!(example.count, 2);
-        assert_eq!(example.first_seen_ms, 1_798_553_578_187);
-        assert_eq!(example.last_seen_ms, 1_798_553_632_414);
-        // ключ по устройству без эфемерного порта
-        assert_eq!(source_host(&example.from), "127.0.0.1");
-        assert!(example.from.ends_with(":52005"));
-        let blocked = rows
-            .iter()
-            .find(|r| r.target == "tcp:blocked.test:80")
-            .unwrap();
-        assert_eq!(blocked.count, 2);
-        let rejected = rows.iter().find(|r| !r.accepted).unwrap();
-        assert_eq!(rejected.count, 3);
-        assert_eq!(rejected.target, "");
+            .filter(|r| r.target == "tcp:example.org:80")
+            .collect();
+        assert_eq!(example.len(), 2);
+        assert_eq!(example[0].at_ms, 1_798_553_632_414);
+        assert_eq!(example[1].at_ms, 1_798_553_578_187);
+        assert!(example[1].from.ends_with(":52005"));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.target == "tcp:blocked.test:80")
+                .count(),
+            2
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| !r.accepted && r.target.is_empty())
+                .count(),
+            3
+        );
         assert!(rows.iter().all(|r| r.outbound.as_deref() != Some("api")));
         // новые впереди: последняя не-сервисная строка — dokodemo
         assert_eq!(rows[0].target, "tcp:127.0.0.1:18080");
+    }
+
+    #[test]
+    fn ring_keeps_repeated_connections_at_the_same_time() {
+        let mut ring = ConnectionRing::new(2);
+        let first = parse_line(LINE_A, 0).unwrap();
+        let mut second = first.clone();
+        second.from = "10.0.0.1:1001".to_string();
+        ring.push(&first);
+        ring.push(&second);
+        assert_eq!(
+            ring.rows()
+                .iter()
+                .map(|row| row.from.as_str())
+                .collect::<Vec<_>>(),
+            [second.from.as_str(), first.from.as_str()]
+        );
     }
 
     #[test]

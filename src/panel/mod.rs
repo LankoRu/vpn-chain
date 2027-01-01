@@ -610,9 +610,7 @@ mod tests {
         assert!(shared.snapshot().is_none());
         // список кладётся независимо
         let row = ConnRow {
-            first_seen_ms: 10,
-            last_seen_ms: 20,
-            count: 3,
+            at_ms: 20,
             from: "192.0.2.1:1000".to_string(),
             target: "tcp:a.test:443".to_string(),
             inbound: Some("reality-in".to_string()),
@@ -631,7 +629,7 @@ mod tests {
         shared.set_status(status.clone());
         let snapshot = shared.snapshot().expect("снимок собран");
         assert_eq!(snapshot.rows.len(), 1);
-        assert_eq!(snapshot.rows[0].count, 3);
+        assert_eq!(snapshot.rows[0], row);
         assert_eq!(snapshot.skipped, 1);
         assert_eq!(snapshot.parsed, 9);
         assert_eq!(snapshot.capacity, 300);

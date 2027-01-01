@@ -311,8 +311,25 @@ const PAGE_JS: &str = r##"(function () {
     if (Math.abs(here - savedScroll.y) > 2) window.scrollTo(0, savedScroll.y);
   }
 
-  /* после любой пересборки: счётчики, фильтр, модалка, тост из сводки */
+  var connClock = new Intl.DateTimeFormat("ru-RU", {
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+  });
+  var connDate = new Intl.DateTimeFormat("ru-RU", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit",
+    minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "short"
+  });
+  function localizeConnTimes() {
+    $all("table.conns time[datetime]").forEach(function (el) {
+      var date = new Date(el.dateTime);
+      if (!Number.isFinite(date.getTime())) return;
+      el.textContent = connClock.format(date);
+      el.title = connDate.format(date);
+    });
+  }
+
+  /* после пересборки: локальное время, счётчики, фильтр, модалка, тост */
   doc.body.addEventListener("htmx:afterSwap", function () {
+    localizeConnTimes();
     syncCounts();
     applyFilter();
     restoreScroll();
@@ -325,6 +342,7 @@ const PAGE_JS: &str = r##"(function () {
   });
 
   doc.addEventListener("DOMContentLoaded", function () {
+    localizeConnTimes();
     var start = (location.hash || "").replace(/^#/, "");
     if (!tabs.some(function (b) { return b.getAttribute("data-tab") === start; })) start = "channels";
     var btn = tabs.filter(function (b) { return b.getAttribute("data-tab") === start; })[0];
@@ -811,33 +829,32 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64, probes: u64
         );
         return pane("frag/conns", ttl_ms(snapshot) / 2, &out);
     }
-    out.push_str("<div class=\"scroll\"><table class=\"conns\"><thead><tr><th>активность</th><th>источник</th><th>прото</th><th>назначение</th><th>куда</th><th>пользователь</th><th class=\"num\">×</th></tr></thead><tbody>");
+    out.push_str("<div class=\"scroll\"><table class=\"conns\"><thead><tr><th>активность</th><th>источник</th><th>прото</th><th>назначение</th><th>куда</th><th>пользователь</th></tr></thead><tbody>");
     for row in rows {
-        let age = human_age(snapshot.generated_at_ms, row.last_seen_ms);
+        let age = human_age(snapshot.generated_at_ms, row.at_ms);
         // подсветка: строка жила меньше 10 с — видно, что список живой
-        let age_secs = snapshot.generated_at_ms.saturating_sub(row.last_seen_ms) / 1000;
+        let age_secs = snapshot.generated_at_ms.saturating_sub(row.at_ms) / 1000;
         let fresh = if age_secs < 10 { " fresh" } else { "" };
+        let utc = format_hms(row.at_ms, 0);
+        let datetime = format!("{}.{:03}Z", utc.replacen(' ', "T", 1), row.at_ms % 1000);
         out.push_str(&format!(
-            "<tr class=\"{row_class}{fresh}\" data-dir=\"{dir}\" data-age=\"{age_secs}\"><td class=\"when\" title=\"первое соединение: {first}\"><b>{clock}</b><span class=\"muted small\"> {age}</span></td>\
+            "<tr class=\"{row_class}{fresh}\" data-dir=\"{dir}\" data-age=\"{age_secs}\"><td class=\"when\"><b><time datetime=\"{datetime}\" title=\"{utc} UTC\">{clock} UTC</time></b><span class=\"muted small\"> {age}</span></td>\
              <td><code class=\"src\">{from}</code></td>\
              <td><span class=\"chip proto proto-{proto}\">{proto}</span></td>\
              <td><code class=\"dst\">{dst}</code></td>\
              <td>{direction}</td>\
-             <td>{user}</td>\
-             <td class=\"num\">{count}</td></tr>",
+             <td>{user}</td></tr>",
             row_class = if row.accepted { "ok-row" } else { "dead-row" },
             dir = direction_kind(snapshot, row),
             age_secs = age_secs,
             fresh = fresh,
-            first = format_hms(row.first_seen_ms, snapshot.local_offset_secs),
-            clock = format_clock(row.last_seen_ms, snapshot.local_offset_secs),
+            clock = format_clock(row.at_ms, 0),
             age = age,
             from = escape(&row.from),
             proto = row.proto(),
             dst = escape(&row.target_display()),
             direction = direction_label(snapshot, row),
             user = identity_label(&snapshot.users, row.email.as_deref()),
-            count = row.count,
         ));
     }
     out.push_str("</tbody></table></div>");
@@ -1501,16 +1518,16 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
             let user = row.email.clone().unwrap_or_default();
             match devices.iter_mut().find(|(h, _, _, _)| *h == host) {
                 Some(entry) => {
-                    entry.1 += row.count;
-                    entry.2 = entry.2.max(row.last_seen_ms);
+                    entry.1 += 1;
+                    entry.2 = entry.2.max(row.at_ms);
                     if !user.is_empty() && !entry.3.contains(&user) {
                         entry.3.push(user);
                     }
                 }
                 None => devices.push((
                     host,
-                    row.count,
-                    row.last_seen_ms,
+                    1,
+                    row.at_ms,
                     if user.is_empty() {
                         Vec::new()
                     } else {
@@ -1756,15 +1773,6 @@ mod tests {
         // счётчик нераспознанных строк и путь источника
         assert!(html.contains("нераспознанных строк лога: 3"));
         assert!(html.contains("/tmp/vpn-chain-panel-test.log"));
-        // время в локальной зоне, причём ПОСЛЕДНЯЯ активность, а не первая
-        assert!(
-            html.contains("<b>17:00:06</b>"),
-            "нет локального времени:\n{html}"
-        );
-        assert!(
-            html.contains("первое соединение: 2026-12-29 17:00:00"),
-            "нет первого времени"
-        );
     }
 
     #[test]
@@ -1807,9 +1815,7 @@ mod tests {
         let base = 1_798_553_000_000;
         status.generated_at_ms = base + 5_000;
         let row = |port: u64, at: u64| crate::panel::accesslog::ConnRow {
-            first_seen_ms: at,
-            last_seen_ms: at,
-            count: 1,
+            at_ms: at,
             from: format!("192.0.2.5:{port}"),
             target: format!("tcp:h{port}.test:443"),
             inbound: Some("reality-in".to_string()),
@@ -1827,6 +1833,19 @@ mod tests {
         assert!(html.contains(" 1 м<"), "нет возраста старой строки: {html}");
         // старая строка — без подсветки
         assert_eq!(html.matches("ok-row fresh").count(), 1);
+        assert!(!html.contains(">×</th>"), "лишний столбец повторов");
+    }
+
+    #[test]
+    fn conns_time_has_absolute_timestamp_and_utc_fallback() {
+        let mut status = status_for("conn-time", Some("se-xhttp"), true);
+        status.local_offset_secs = 3 * 3600;
+        let rows = rows_from_fixture("conn-time");
+        let html = conns(&status, &rows, 0, 0);
+        assert!(
+            html.contains("<time datetime=\"2026-12-29T14:00:06.000Z\" title=\"2026-12-29 14:00:06 UTC\">14:00:06 UTC</time>"),
+            "{html}"
+        );
     }
 
     /// Онлайн-блок группирует соединения по устройству (IP без порта).
@@ -1835,9 +1854,7 @@ mod tests {
         let mut status = status_for("group", Some("se-xhttp"), true);
         status.online.clear();
         let mk = |port: u64, target: &str, at: u64| crate::panel::accesslog::ConnRow {
-            first_seen_ms: at,
-            last_seen_ms: at,
-            count: 1,
+            at_ms: at,
             from: format!("192.0.2.7:{port}"),
             target: target.to_string(),
             inbound: Some("reality-in".to_string()),
