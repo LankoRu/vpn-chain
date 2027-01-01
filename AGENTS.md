@@ -191,14 +191,19 @@ VPS**: RU-сайты напрямую, заблокированные — чер
   origin настроен; локальный тулчейн rustc/cargo 1.100.1, xray v26.11.9 в
   `.tmp/xray/xray` (для `xray run -test` и живых проверок форматов).
 - Реализованы вехи M1–M3, M5–M7 (часть), M6.5, CI (архивированы в specs/);
-  активные changes: m4-installer, m8-finalize и m5-users-stats (реализован и
-  развёрнут, ждёт `/openspec-verify-change` + архива).
+  активные changes: m4-installer и m8-finalize (оба 0% реализации).
 - M5 (пользователи + персональные подписки) реализована и развёрнута на
   русском VPS (2027-01-01): `user …` поверх state, отключение без смены ключей,
   `/sub/<token>` роутом панели + nginx-снаппет (`config/nginx-sub-location.conf.tpl`,
   секретный префикс в `/etc/vpn-chain/sub.env`). Накопительный учёт трафика
-  снят с объёма по решению пользователя. Change `m5-users-stats` — задачи
-  закрыты, на архив не ставился.
+  снят с объёма по решению пользователя. Change `m5-users-stats` заархивирован
+  → specs `users-traffic`.
+- Панель: вкладка «Пользователи» — список, add/rename/enable/disable/remove,
+  выдача vless-ссылки и параметров AWG, URL и текст подписки, кнопка
+  «Применить к входу» (render → xray -test → замена → рестарт юнита → awg
+  apply). Развёрнута на русском VPS: юнит `vpn-chain-panel` дополнен
+  `--config/--unit/--lists/--sub-base`. Change `m9-panel-users` заархивирован
+  → specs `control-panel`.
 - M9 (панель) реализована и развёрнута на русском VPS: вкладки «Выходы»,
   «Пины» (закрепить / сменить выход / снять — живьём через `xray api adrules`),
   «Подключения», «Онлайн», кнопка темы; `panel serve|snapshot`, `exit force`.
