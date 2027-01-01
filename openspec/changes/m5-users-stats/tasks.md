@@ -60,6 +60,11 @@
 - [x] 5.3 Полный прогон: `cargo fmt`, `cargo clippy --all-targets -- -D
       warnings`, `cargo test`, `xray run -test` на сгенерированном конфиге.
       Проверка: зелёные.
-- [ ] 5.4 (по команде) Применить на RU-сервере: `user add`, `user sub`,
-      `user disable/enable`, `user remove` — проверить подписку через nginx и
-      работоспособность существующего устройства.
+- [x] 5.4 Применить на RU-сервере (2027-01-01): `user add`/`sub`/`disable`/
+      `enable`/`token-reset`/`remove` с `--config --unit vpn-chain-xray`;
+      снаппет nginx с секретным префиксом; снаружи проверено 200 (ссылка),
+      403 (отключённый), 404 (чужой/отозванный токен). Конфиг после add
+      отличался от бэкапа только добавлением клиента `user-2-reality`
+      (routing/outbounds идентичны); пиры AWG 1→2→1; устройство пользователя
+      ходило через `se-reality` во время проверок. Серверный префикс — в
+      gitignored `servers/` и `/etc/vpn-chain/sub.env` (0600).

@@ -332,6 +332,10 @@ fn hex_string(bytes: &[u8]) -> String {
 pub fn reality_link(state: &State, user: &User) -> Result<String, UserError> {
     let public_key = awg::x25519_public(&state.entrance.reality.private_key)
         .map_err(|e| UserError::AwgKey(e.to_string()))?;
+    // Xray (`xray x25519`) оперирует pbk без выравнивания, и клиент v26.11.9
+    // отвергает ключ с `=`: `Failed to build REALITY config: invalid
+    // "password"`. Ссылка отдаётся в том же начертании, что печатает xray.
+    let public_key = public_key.trim_end_matches('=').to_string();
     let short_id = state
         .entrance
         .reality
@@ -673,6 +677,15 @@ mod tests {
         assert!(link.contains("sni=vpn.example.org"));
         assert!(link.contains("sid=ab12"));
         assert!(link.ends_with("#alice"));
+        // pbk без выравнивания: xray v26.11.9 иначе не собирает REALITY-конфиг
+        let pbk = link
+            .split("pbk=")
+            .nth(1)
+            .expect("pbk в ссылке")
+            .split('&')
+            .next()
+            .expect("значение pbk");
+        assert_eq!(pbk.len(), 43, "pbk без `=`: {pbk}");
         assert!(!link.contains(&state.entrance.reality.private_key));
         let _ = parsed;
     }
