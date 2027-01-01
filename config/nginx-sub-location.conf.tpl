@@ -53,11 +53,12 @@ location ~ ^/SUB_PREFIX/(?<sub_token>[0-9a-f]{32})$ {
     add_header Cache-Control "no-store" always;
 }
 
-# 3) Проверка и применение:
+# 3) Проверка и применение (наружу смотрим на 443 — SNI-роутер ведёт на
+#    vhost 127.0.0.1:8443; сам 8443 наружу не слушается):
 #
 #    nginx -t && systemctl reload nginx
-#    curl -k -s -o /dev/null -w '%{http_code}\n' https://RU_DOMAIN:8443/SUB_PREFIX/deadbeefdeadbeefdeadbeefdeadbeef  # 404
-#    curl -k -s https://RU_DOMAIN:8443/SUB_PREFIX/TOKEN | head -2                               # vless://...
+#    curl -s -o /dev/null -w '%{http_code}\n' https://RU_DOMAIN/SUB_PREFIX/deadbeefdeadbeefdeadbeefdeadbeef   # 404
+#    curl -s https://RU_DOMAIN/SUB_PREFIX/TOKEN | head -2                                          # vless://...
 #
 # 4) Пользователю выдаётся ссылка вида
 #    https://RU_DOMAIN:8443/SUB_PREFIX/<token> — её печатает

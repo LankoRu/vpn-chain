@@ -40,7 +40,7 @@ vpn-chain user rename <имя|id> "<новое имя>"
 vpn-chain user disable <имя|id> [--config …]     # временная блокировка
 vpn-chain user enable  <имя|id> [--config …]
 vpn-chain user remove  <имя|id> [--config …]     # отзыв учётки
-vpn-chain user sub      <имя|id> [--print] [--url-base https://домен:8443/ПРЕФИКС]
+vpn-chain user sub      <имя|id> [--print] [--url-base https://домен/ПРЕФИКС]
 vpn-chain user token-reset <имя|id> [--url-base …]
 ```
 
@@ -79,7 +79,8 @@ http://127.0.0.1:8787/sub/$sub_token`, без `auth_basic` (секрет — с�
 с `limit_req` и `access_log off`. Прочие пути панели наружу не выглядят:
 префиксная `location /SUB_PREFIX/ { return 404; }`.
 
-Публичный URL: `https://<домен входа>:8443/SUB_PREFIX/<token>`. `user sub`
+Публичный URL: `https://<домен входа>/SUB_PREFIX/<token>` (наружный 443:
+SNI-роутер nginx ведёт с него на loopback-vhost 127.0.0.1:8443). `user sub`
 печатает его с литералом `SUB_PREFIX` — реальный префикс передаётся
 `--url-base`.
 

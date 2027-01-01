@@ -960,13 +960,14 @@ fn cmd_user(
 /// DNS туннеля по умолчанию — тот же, что у `awg client`.
 const DEFAULT_AWG_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8));
 
-/// Публичный URL подписки. Основа по умолчанию — домен входа и 8443 (тот же
-/// vhost, что у панели) с литералом `SUB_PREFIX`: реальный секретный префикс
-/// знает только nginx, он подставляется `--url-base`.
+/// Публичный URL подписки. Основа по умолчанию — домен входа на 443 (наружный
+/// слушатель; SNI-роутер nginx ведёт с него на loopback-vhost) с литералом
+/// `SUB_PREFIX`: реальный секретный префикс знает только nginx, он
+/// передаётся `--url-base`.
 fn sub_url(state: &State, token: &str, url_base: Option<&str>) -> String {
     let base = url_base
         .map(|base| base.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| format!("https://{}:8443/SUB_PREFIX", state.entrance.domain));
+        .unwrap_or_else(|| format!("https://{}/SUB_PREFIX", state.entrance.domain));
     format!("{base}/{token}")
 }
 
