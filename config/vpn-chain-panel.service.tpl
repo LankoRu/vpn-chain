@@ -6,11 +6,21 @@ Wants=vpn-chain-xray.service
 
 [Service]
 Type=simple
-# Панель только читает: статус перебора из снимка в /run/vpn-chain, факты из
-# `xray api` на loopback, направление запросов из access-лога Xray.
-# Наружу не слушает — доступ через nginx на 443 с auth_basic (docs/panel.md).
+# Статусы панель берёт из снимка в /run/vpn-chain, факты из `xray api` на
+# loopback, направления запросов — из access-лога Xray. Наружу не слушает —
+# доступ через nginx на 443 с auth_basic (docs/panel.md).
 # --bind/--api/--xray по умолчанию: 127.0.0.1:8787, 127.0.0.1:10085, xray.
-ExecStart=/usr/local/bin/vpn-chain --state /etc/vpn-chain/state.json panel serve
+#
+# --config включает на вкладке «Пользователи» кнопку «Применить»: панель тогда
+# умеет перерендерить конфиг, проверить его `xray run -test`, заменить файл,
+# перезапустить --unit и переприменить AWG (активные сессии сбрасываются).
+# Без --config панель меняет только состояние (режим только чтение).
+# Юнит работает от root, иначе systemctl restart vpn-chain-xray не пройдет.
+# --sub-base — основа публичного URL подписки из nginx-снаппета (секретный
+# префикс хранится на сервере, в репозиторий не попадает):
+#   --sub-base https://RU_DOMAIN:8443/SUB_PREFIX
+ExecStart=/usr/local/bin/vpn-chain --state /etc/vpn-chain/state.json panel serve \
+    --config /etc/vpn-chain/xray.json --unit vpn-chain-xray --lists /etc/vpn-chain/lists.json
 # /run/vpn-chain — снимок контроллера, /var/log/vpn-chain — access-лог (0700,
 # в нём адреса клиентов). Каталог создаётся до старта: xray открывает файл
 # лога при запуске и падает без каталога.
@@ -31,8 +41,9 @@ Nice=10
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=read-only
-# Смена force пишет намерение в /etc/vpn-chain/state.json, поэтому /etc не
-# переводим в read-only (ProtectSystem=full ломал бы запись состояния).
+# Смена force и применение конфига пишут в /etc/vpn-chain (state.json,
+# xray.json), поэтому /etc не переводим в read-only (ProtectSystem=full ломал
+# бы запись состояния).
 ReadWritePaths=/run/vpn-chain /var/log/vpn-chain /etc/vpn-chain
 
 [Install]

@@ -4,10 +4,12 @@
 //! проверяют маршруты без сокета. `run()` — цикл tiny_http поверх неё.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tiny_http::{Header, Method, Response, Server};
 
+use crate::awg_apply::CommandRunner;
+use crate::cli::{RestarterProvider, ValidatorProvider};
 use crate::panel::html;
 use crate::panel::status::XrayApi;
 use crate::panel::Shared;
@@ -199,7 +201,8 @@ fn pin_notice(ok: bool, text: impl Into<String>) -> Option<html::PinNotice> {
     })
 }
 
-/// Маршрутизатор: метод + цель + тело формы → ответ.
+/// Маршрутизатор: метод + цель + тело формы → ответ (без применения конфига:
+/// режим панели только-чтение, как до вкладки «Пользователи»).
 pub fn route<A: XrayApi>(
     method: &str,
     target: &str,
@@ -208,21 +211,49 @@ pub fn route<A: XrayApi>(
     applier: &Mutex<ForceApplier<A>>,
     state_path: &Path,
 ) -> Reply {
-    let path = target.split_once('?').map_or(target, |(p, _)| p);
-    let mut reply = route_inner(method, path, body, shared, applier, state_path);
+    route_ctx(
+        method,
+        target,
+        body,
+        shared,
+        applier,
+        state_path,
+        &UsersCtx::default(),
+    )
+}
+
+/// То же, но с контекстом вкладки «Пользователи» (применение конфига и основа
+/// URL подписки приходят из параметров `panel serve`).
+pub fn route_ctx<A: XrayApi>(
+    method: &str,
+    target: &str,
+    body: &str,
+    shared: &Shared,
+    applier: &Mutex<ForceApplier<A>>,
+    state_path: &Path,
+    ctx: &UsersCtx,
+) -> Reply {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (target, ""),
+    };
+    let mut reply = route_inner(method, path, query, body, shared, applier, state_path, ctx);
     if method == "HEAD" {
         reply.body.clear();
     }
     reply
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_inner<A: XrayApi>(
     method: &str,
     path: &str,
+    query: &str,
     body: &str,
     shared: &Shared,
     applier: &Mutex<ForceApplier<A>>,
     state_path: &Path,
+    ctx: &UsersCtx,
 ) -> Reply {
     match (method, path) {
         ("GET", "/") | ("HEAD", "/") => match shared.snapshot() {
@@ -230,12 +261,16 @@ fn route_inner<A: XrayApi>(
                 200,
                 html::page(shared.nonce(), snapshot.status.panel.status_ttl_secs),
             ),
-            None => Reply::html(
-                200,
-                "<!doctype html><meta charset=utf-8><title>vpn-chain</title>\
-                 <p>Панель запускается: источники данных ещё не прочитаны.</p>\
-                 <meta http-equiv=\"refresh\" content=\"2\">",
-            ),
+            // Нет снимка (xray/снимок перебора ещё не прочитаны или лежат):
+            // страница обязана оставаться рабочей — с носителем страницы,
+            // иначе вкладка «Пользователи» не сможет ничего изменить.
+            None => {
+                let stub = "<!doctype html><html lang=\"ru\"><head><meta charset=utf-8>\
+                     <title>vpn-chain</title><meta name=\"panel-nonce\" content=\"{nonce}\">\
+                     </head><body><p>Панель запускается: источники данных ещё не прочитаны.</p>\
+                     <meta http-equiv=\"refresh\" content=\"2\"></body></html>";
+                Reply::html(200, html::inject_nonce(stub, shared.nonce()))
+            }
         },
         ("GET", "/healthz") => Reply::text(200, "ok"),
         ("GET", "/assets/htmx.min.js") => Reply::js(html::HTMX_JS),
@@ -300,6 +335,22 @@ fn route_inner<A: XrayApi>(
         ("POST", "/action/pin-add") => pin_add(body, shared, applier, state_path),
         ("POST", "/action/pin-remove") => pin_remove(body, shared, applier, state_path),
         ("POST", "/action/pin-move") => pin_move(body, shared, applier, state_path),
+        // Вкладка «Пользователи» (M5 из UI): чтение — GET, изменения — POST с
+        // носителем страницы, как у пинов.
+        ("GET", "/frag/users") | ("HEAD", "/frag/users") => {
+            users_reply(state_path, shared, ctx, None)
+        }
+        ("GET", "/frag/user-params") | ("HEAD", "/frag/user-params") => {
+            user_params_frag(query, state_path, ctx)
+        }
+        ("POST", "/action/user-add") => user_add(body, shared, state_path, ctx),
+        ("POST", "/action/user-rename") => user_rename(body, shared, state_path, ctx),
+        ("POST", "/action/user-enable") => user_toggle(body, shared, state_path, ctx, true),
+        ("POST", "/action/user-disable") => user_toggle(body, shared, state_path, ctx, false),
+        ("POST", "/action/user-remove") => user_remove(body, shared, state_path, ctx),
+        ("POST", "/action/user-sub") => user_sub(body, shared, state_path, ctx),
+        ("POST", "/action/user-token-reset") => user_token_reset(body, shared, state_path, ctx),
+        ("POST", "/action/users-apply") => users_apply(body, shared, state_path, ctx),
         // Персональная подписка (M5): секрет — сам токен в пути, поэтому этот
         // роут отдаётся наружу без basic-auth (см. nginx-sub-location.conf.tpl).
         ("GET", p) | ("HEAD", p) if p.starts_with("/sub/") => {
@@ -335,6 +386,561 @@ fn subscription_reply(token: &str, state_path: &Path) -> Reply {
     match crate::users::subscription_text(&state, user) {
         Ok(text) => Reply::text(200, text),
         Err(error) => Reply::text(500, format!("подписка не собрана: {error}")),
+    }
+}
+
+/// Основа публичного URL подписки и возможность применить конфиг из панели.
+#[derive(Default)]
+pub struct UsersCtx {
+    /// `None` — кнопка «Применить» не предлагается (`panel serve` без
+    /// `--config`): вкладка меняет только состояние.
+    pub apply: Option<ApplyDeps>,
+    /// Основа URL вида `https://домен/ПРЕФИКС` для показа ссылки подписки.
+    pub sub_base: Option<String>,
+}
+
+/// Что нужно, чтобы перерендерить и применить конфиг (тот же путь, что CLI).
+pub struct ApplyDeps {
+    /// `lists.json` для рендера routing.
+    pub lists_path: PathBuf,
+    /// Целевой xray-конфиг.
+    pub config: PathBuf,
+    /// Systemd-юнит для рестарта.
+    pub unit: String,
+    /// Бинарь xray для `xray run -test`.
+    pub xray_bin: PathBuf,
+    /// Фабрика валидатора (в тестах — mock).
+    pub validators: Arc<dyn ValidatorProvider>,
+    /// Фабрика рестартера (в тестах — mock).
+    pub restarters: Arc<dyn RestarterProvider>,
+    /// Раннер системных команд для `awg apply` (в тестах — mock).
+    pub runner: Arc<dyn CommandRunner>,
+}
+
+/// Вкладка «Пользователи»: таблица из состояния + признак неприменённых
+/// изменений. Состояние читается на каждый запрос, поэтому правки CLI видны
+/// без перезапуска панели.
+fn users_reply(
+    state_path: &Path,
+    shared: &Shared,
+    ctx: &UsersCtx,
+    notice: Option<html::Notice>,
+) -> Reply {
+    let apply_enabled = ctx.apply.is_some();
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => {
+            let body = html::users_view(
+                &[],
+                html::UsersPanel {
+                    notice: Some(html::Notice {
+                        ok: false,
+                        text: format!("состояние не читается: {error}"),
+                    }),
+                    pending: None,
+                    apply_enabled,
+                    awg_ready: false,
+                },
+            );
+            return Reply::html(500, html::inject_nonce(&body, shared.nonce()));
+        }
+    };
+    let body = html::users_view(
+        &state.users,
+        html::UsersPanel {
+            notice,
+            pending: shared.pending_ops(apply_enabled),
+            apply_enabled,
+            awg_ready: state.entrance.awg.is_some(),
+        },
+    );
+    Reply::html(200, html::inject_nonce(&body, shared.nonce()))
+}
+
+/// Разбор POST-действия вкладки: носитель страницы + поля формы.
+fn user_form(body: &str, shared: &Shared) -> Result<UserForm, Reply> {
+    let Some(form) = parse_form(body) else {
+        return Err(Reply::text(400, "тело запроса не разобрано"));
+    };
+    let nonce = form.get("nonce").map(String::as_str).unwrap_or("");
+    if !shared.check_nonce(nonce) {
+        return Err(Reply::text(
+            403,
+            "носитель страницы не совпал (изменения не применены)",
+        ));
+    }
+    Ok(UserForm(form))
+}
+
+/// Поля формы вкладки «Пользователи».
+struct UserForm(std::collections::BTreeMap<String, String>);
+
+impl UserForm {
+    /// Обязательное поле `user` (имя или id).
+    fn user(&self) -> Result<String, String> {
+        self.0
+            .get("user")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "не указан пользователь".to_string())
+    }
+}
+
+/// Общий путь изменяющей операции: candidate → save → (если операция меняет
+/// конфиг) отметка «не применено». При любой ошибке состояние остаётся
+/// прежним, а вкладка показывает причину.
+fn user_mutation(
+    body: &str,
+    shared: &Shared,
+    state_path: &Path,
+    ctx: &UsersCtx,
+    field: Option<&str>,
+    affects_config: bool,
+    op: impl FnOnce(&mut State, &UserForm) -> Result<String, String>,
+) -> Reply {
+    let form = match user_form(body, shared) {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    if let Some(field) = field {
+        if form
+            .0
+            .get(field)
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+        {
+            return users_reply(
+                state_path,
+                shared,
+                ctx,
+                Some(html::Notice {
+                    ok: false,
+                    text: format!("не заполнено поле «{field}»"),
+                }),
+            );
+        }
+    }
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let mut candidate = state.clone();
+    let text = match op(&mut candidate, &form) {
+        Ok(text) => text,
+        Err(error) => {
+            return users_reply(
+                state_path,
+                shared,
+                ctx,
+                Some(html::Notice {
+                    ok: false,
+                    text: format!("состояние не изменено: {error}"),
+                }),
+            )
+        }
+    };
+    if let Err(error) = crate::cli::save_state(state_path, &candidate) {
+        return users_reply(
+            state_path,
+            shared,
+            ctx,
+            Some(html::Notice {
+                ok: false,
+                text: format!("состояние не записано: {error}"),
+            }),
+        );
+    }
+    // Токен подписки и имя в xray-конфиге не участвуют: «применить» после них
+    // не требуется (email клиента строится по id).
+    if affects_config {
+        shared.note_user_op();
+    }
+    shared.mark_dirty();
+    users_reply(
+        state_path,
+        shared,
+        ctx,
+        Some(html::Notice { ok: true, text }),
+    )
+}
+
+/// `POST /action/user-add`: имя + опциональный публичный ключ клиента.
+fn user_add(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    user_mutation(
+        body,
+        shared,
+        state_path,
+        ctx,
+        Some("name"),
+        true,
+        |state, form| {
+            let name = form.0.get("name").map(String::as_str).unwrap_or("");
+            let public_key = form
+                .0
+                .get("public_key")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let issued = crate::users::issue_user(
+                state,
+                crate::users::UserDraft {
+                    name: name.to_string(),
+                    awg_public_key: public_key,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            let user = issued.user.clone();
+            state
+                .add_user(user.clone())
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "добавлен {}: id {}, адрес {}, Reality uuid {}",
+                user.name, user.id, user.awg_address, user.reality_uuid
+            ))
+        },
+    )
+}
+
+/// `POST /action/user-rename` — имя, identity не трогаются.
+fn user_rename(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    user_mutation(
+        body,
+        shared,
+        state_path,
+        ctx,
+        Some("name"),
+        false,
+        |state, form| {
+            let needle = form.user()?;
+            let name = form.0.get("name").map(String::as_str).unwrap_or("");
+            let user = state
+                .rename_user(&needle, name)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "переименован: {} (id {}, ключи те же)",
+                user.name, user.id
+            ))
+        },
+    )
+}
+
+/// `POST /action/user-enable` / `user-disable`: флаг без смены ключей.
+fn user_toggle(
+    body: &str,
+    shared: &Shared,
+    state_path: &Path,
+    ctx: &UsersCtx,
+    enabled: bool,
+) -> Reply {
+    user_mutation(
+        body,
+        shared,
+        state_path,
+        ctx,
+        None,
+        true,
+        move |state, form| {
+            let needle = form.user()?;
+            let user = state
+                .set_user_enabled(&needle, enabled)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "{}: {} (id {}, {} в конфиг после применения)",
+                user.name,
+                user.id,
+                if enabled {
+                    "вернётся"
+                } else {
+                    "исчезнет"
+                },
+                if enabled {
+                    "клиент"
+                } else {
+                    "строка"
+                }
+            ))
+        },
+    )
+}
+
+/// `POST /action/user-remove`: отзыв учётки (подписка перестаёт работать).
+fn user_remove(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    user_mutation(body, shared, state_path, ctx, None, true, |state, form| {
+        let needle = form.user()?;
+        let removed = state
+            .remove_user(&needle)
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "удалён {} (id {}); его ссылка и пир отозваны после применения",
+            removed.name, removed.id
+        ))
+    })
+}
+
+/// `POST /action/user-token-reset`: новый токен, старый путь умирает.
+fn user_token_reset(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    let form = match user_form(body, shared) {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let needle = match form.user() {
+        Ok(needle) => needle,
+        Err(error) => return Reply::text(400, error),
+    };
+    let mut state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let token = match state.rotate_sub_token(&needle) {
+        Ok(token) => token,
+        Err(error) => {
+            return users_reply(
+                state_path,
+                shared,
+                ctx,
+                Some(html::Notice {
+                    ok: false,
+                    text: format!("токен не изменён: {error}"),
+                }),
+            )
+        }
+    };
+    if let Err(error) = crate::cli::save_state(state_path, &state) {
+        return Reply::text(500, format!("состояние не записано: {error}"));
+    }
+    let user = match state.find_user(&needle) {
+        Ok(user) => user,
+        Err(_) => return Reply::text(404, "пользователь не найден"),
+    };
+    user_params_reply(
+        &state,
+        user,
+        ctx,
+        Some(format!("токен выпущен заново: {}…", &token[..8])),
+        true,
+    )
+}
+
+/// Блок параметров одного пользователя: vless-ссылка, параметры AWG-входа и
+/// URL подписки (для `GET /frag/user-params`, `POST /action/user-sub` и
+/// `POST /action/user-token-reset`).
+fn user_params_reply(
+    state: &State,
+    user: &crate::state::User,
+    ctx: &UsersCtx,
+    note: Option<String>,
+    include_sub_text: bool,
+) -> Reply {
+    let link = crate::users::reality_link(state, user).ok();
+    // Параметры AWG-входа — по возможности: битый ключ входа не лишает ссылки.
+    let awg =
+        crate::awg::entrance_client_params(state, &user.name, crate::users::DEFAULT_AWG_DNS).ok();
+    let sub_url = user.sub_token.as_deref().map(|token| match &ctx.sub_base {
+        Some(base) => format!("{}/{}", base.trim_end_matches('/'), token),
+        None => format!("/sub/{token}"),
+    });
+    // Текст подписки показываем только сразу после выпуска/ротации токена:
+    // именно его отдаёт GET /sub/<token>, и оператор видит совпадение.
+    let sub_text = match (include_sub_text, user.sub_token.as_deref()) {
+        (true, _) => crate::users::subscription_text(state, user).ok(),
+        _ => None,
+    };
+    let sub = match (&sub_url, &sub_text) {
+        (Some(url), Some(text)) => Some((url.as_str(), text.as_str())),
+        _ => None,
+    };
+    Reply::html(
+        200,
+        html::user_params(user, link.as_deref(), awg.as_deref(), sub, note.as_deref()),
+    )
+}
+
+/// `GET /frag/user-params?user=<имя|id>` — параметры существующей учётки без
+/// выпуска токена (чтение не мутирует состояние).
+fn user_params_frag(query: &str, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    let form = parse_form(query).unwrap_or_default();
+    let needle = form
+        .get("user")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(needle) = needle else {
+        return Reply::text(400, "не указан пользователь");
+    };
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    match state.find_user(&needle) {
+        Ok(user) => user_params_reply(&state, user, ctx, None, false),
+        Err(_) => Reply::text(404, "пользователь не найден"),
+    }
+}
+
+/// `POST /action/user-sub`: ленивый выпуск токена + блок параметров.
+fn user_sub(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    let form = match user_form(body, shared) {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let needle = match form.user() {
+        Ok(needle) => needle,
+        Err(error) => return Reply::text(400, error),
+    };
+    let state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let had_token = match state.find_user(&needle) {
+        Ok(user) => user.sub_token.is_some(),
+        Err(_) => return Reply::text(404, "пользователь не найден"),
+    };
+    let mut candidate = state.clone();
+    let token = match candidate.ensure_sub_token(&needle) {
+        Ok(token) => token,
+        Err(error) => {
+            return users_reply(
+                state_path,
+                shared,
+                ctx,
+                Some(html::Notice {
+                    ok: false,
+                    text: format!("подписка не выдана: {error}"),
+                }),
+            )
+        }
+    };
+    // Новый токен — единственная запись состояния; существующий не пересоздаём
+    // и признак «не применено» не наращиваем (в конфиге токена нет).
+    if !had_token {
+        if let Err(error) = crate::cli::save_state(state_path, &candidate) {
+            return Reply::text(500, format!("состояние не записано: {error}"));
+        }
+    }
+    let user = match candidate.find_user(&needle) {
+        Ok(user) => user,
+        Err(_) => return Reply::text(404, "пользователь не найден"),
+    };
+    let mut note = if had_token {
+        None
+    } else {
+        Some(format!("токен выпущен впервые: {}…", &token[..8]))
+    };
+    if !user.enabled {
+        note = Some("учётка отключена — по этой ссылке подписка отдаст 403".to_string());
+    }
+    user_params_reply(&candidate, user, ctx, note, true)
+}
+
+/// `POST /action/users-apply`: рендер → `xray run -test` → замена → рестарт →
+/// `awg apply`. Один одновременный запуск, при отказе конфиг остаётся прежним.
+fn users_apply(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    let form = match user_form(body, shared) {
+        Ok(form) => form,
+        Err(reply) => return reply,
+    };
+    let _ = form;
+    let Some(deps) = &ctx.apply else {
+        return users_reply(
+            state_path,
+            shared,
+            ctx,
+            Some(html::Notice {
+                ok: false,
+                text: "применение из панели не настроено (panel serve без --config)".to_string(),
+            }),
+        );
+    };
+    if !shared.try_begin_apply() {
+        return users_reply(
+            state_path,
+            shared,
+            ctx,
+            Some(html::Notice {
+                ok: false,
+                text: "применение уже выполняется — подожди окончания".to_string(),
+            }),
+        );
+    }
+    let outcome = run_apply(state_path, deps);
+    match outcome {
+        Ok(text) => {
+            shared.end_apply(true);
+            users_reply(
+                state_path,
+                shared,
+                ctx,
+                Some(html::Notice { ok: true, text }),
+            )
+        }
+        Err(error) => {
+            shared.end_apply(false);
+            users_reply(
+                state_path,
+                shared,
+                ctx,
+                Some(html::Notice {
+                    ok: false,
+                    text: format!("конфиг не применён: {error}"),
+                }),
+            )
+        }
+    }
+}
+
+/// Сам цикл применения (отделён от ответа, чтобы тесты гоняли его напрямую).
+fn run_apply(state_path: &Path, deps: &ApplyDeps) -> Result<String, String> {
+    let state = crate::cli::load_state(state_path).map_err(|error| error.to_string())?;
+    let lists = crate::cli::load_lists(Some(&deps.lists_path)).map_err(|e| e.to_string())?;
+    let validator = deps.validators.validator(&deps.xray_bin);
+    let restarter = deps.restarters.restarter(&deps.unit);
+    let outcome = crate::apply::apply(&state, &lists, &deps.config, &*validator, &*restarter)
+        .map_err(|error| error.to_string())?;
+    // AWG переприменяем только если вход настроен: иначе setconf не нужен.
+    if state.entrance.awg.is_some() {
+        crate::awg_apply::apply_awg(&state, &*deps.runner)
+            .map_err(|error| format!("конфиг применён, но AWG не переприменён: {error}"))?;
+    }
+    Ok(match outcome {
+        crate::apply::ApplyOutcome::Applied => format!(
+            "конфиг применён: {} (юнит {} перезапущен, {} — активные сессии сброшены)",
+            deps.config.display(),
+            deps.unit,
+            state.users.len()
+        ),
+        crate::apply::ApplyOutcome::Unchanged => {
+            "конфиг не изменился: он уже соответствует состоянию".to_string()
+        }
+    })
+}
+
+/// Совпадает ли конфиг на диске с рендером состояния (для признака
+/// «есть неприменённые изменения» при старте панели).
+#[must_use]
+pub fn config_matches(rendered: &str, on_disk: &str) -> bool {
+    fn normalize(raw: &str) -> Option<serde_json::Value> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        // Пустые значения `null` и отсутствие поля — одно и то же для xray;
+        // сравниваем canonical-деревья без них, чтобы не пугать оператора.
+        fn prune(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.retain(|_, item| !matches!(item, serde_json::Value::Null));
+                    for item in map.values_mut() {
+                        prune(item);
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(prune),
+                _ => {}
+            }
+        }
+        let mut value = value;
+        prune(&mut value);
+        Some(value)
+    }
+    match (normalize(rendered), normalize(on_disk)) {
+        (Some(a), Some(b)) => a == b,
+        // Не разобрали JSON — считаем, что расхождение есть (покажем баннер).
+        _ => false,
     }
 }
 
@@ -627,6 +1233,7 @@ pub fn run<A: XrayApi>(
     shared: &Shared,
     applier: &Mutex<ForceApplier<A>>,
     state_path: &Path,
+    ctx: &UsersCtx,
 ) -> anyhow::Result<()> {
     for mut request in listener.incoming_requests() {
         shared.note_request();
@@ -646,7 +1253,7 @@ pub fn run<A: XrayApi>(
         } else {
             String::new()
         };
-        let reply = route(method, &target, &body, shared, applier, state_path);
+        let reply = route_ctx(method, &target, &body, shared, applier, state_path, ctx);
         let header = Header::from_bytes("Content-Type", reply.content_type.as_bytes())
             .ok()
             .unwrap_or_else(|| {
@@ -672,10 +1279,13 @@ pub fn run<A: XrayApi>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apply::{ConfigValidator, ServiceRestarter};
     use crate::awg_apply::{CommandOutput, CommandRunner};
+    use crate::cli::{RestarterProvider, ValidatorProvider};
     use crate::fallback::write_snapshot;
     use crate::panel::status::tests::{snapshot, state, FakeApi};
     use crate::panel::status::{collect, XrayCliApi};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
 
     /// Мок `xray api bo`: пишет вызовы, может падать.
@@ -816,6 +1426,637 @@ mod tests {
             path,
             force_path: dir.join("disabled-token"),
         }
+    }
+
+    /// Mock-валидатор конфига: пишет результат и считает вызовы.
+    struct StubValidator {
+        ok: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ConfigValidator for StubValidator {
+        fn validate(&self, _config_path: &Path) -> Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.ok {
+                Ok(())
+            } else {
+                Err("xray отверг конфиг".to_string())
+            }
+        }
+    }
+
+    struct StubValidatorProvider {
+        ok: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ValidatorProvider for StubValidatorProvider {
+        fn validator(&self, _binary: &Path) -> Box<dyn ConfigValidator> {
+            Box::new(StubValidator {
+                ok: self.ok,
+                calls: Arc::clone(&self.calls),
+            })
+        }
+    }
+
+    /// Mock-рестартер: считает рестарты, умеет падать.
+    struct StubRestarter {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+    }
+
+    impl ServiceRestarter for StubRestarter {
+        fn restart(&self) -> Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err("systemd отказал".to_string());
+            }
+            Ok(())
+        }
+    }
+
+    struct StubRestarterProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+    }
+
+    impl RestarterProvider for StubRestarterProvider {
+        fn restarter(&self, _unit: &str) -> Box<dyn ServiceRestarter> {
+            Box::new(StubRestarter {
+                calls: Arc::clone(&self.calls),
+                fail: self.fail,
+            })
+        }
+    }
+
+    /// Mock-раннер системных команд (`awg setconf`, `ip …`): считает запуски.
+    #[derive(Default)]
+    struct CountingRunner {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CommandRunner for CountingRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // `ip link show awg-in` — интерфейс есть (иначе apply стал бы его поднимать)
+            let stdout = if program == "ip" && args.first().copied() == Some("link") {
+                "awg-in\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CommandOutput {
+                code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn spawn(&self, program: &str, args: &[&str]) -> Result<(), String> {
+            self.run(program, args).map(|_| ())
+        }
+
+        fn spawn_with_env(&self, _p: &str, _a: &[&str], _e: &[(&str, &str)]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Состояние вкладки «Пользователи»: два пользователя (активный + отключённый),
+    /// access-лог во временном каталоге (apply создаёт его сам).
+    fn users_state(label: &str) -> (TempState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vpn-users-{}-{label}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = state(label);
+        st.panel.fallback_status_path = dir.join("missing-snapshot.json");
+        st.panel.access_log.path = dir.join("access.log");
+        let (reality_private, _) = crate::awg::generate_awg_keypair().unwrap();
+        let (awg_private, _) = crate::awg::generate_awg_keypair().unwrap();
+        st.entrance.reality.private_key = reality_private;
+        st.entrance.awg = Some(crate::state::AwgInbound {
+            private_key: awg_private,
+            listen_port: 443,
+            subnet: "10.9.0.0/24".parse().unwrap(),
+            mtu: 1280,
+            obfuscation: Default::default(),
+        });
+        st.users = vec![
+            crate::state::User::new(
+                1,
+                "Алиса",
+                "11111111-1111-1111-1111-111111111111",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "10.9.0.2".parse().unwrap(),
+            ),
+            crate::state::User {
+                enabled: false,
+                ..crate::state::User::new(
+                    2,
+                    "<script>x</script>",
+                    "22222222-2222-2222-2222-222222222222",
+                    "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                    "10.9.0.3".parse().unwrap(),
+                )
+            },
+        ];
+        st.validate().expect("состояние вкладки валидно");
+        let path = dir.join("state.json");
+        crate::cli::save_state(&path, &st).unwrap();
+        (
+            TempState {
+                path,
+                force_path: dir.join("xray.json"),
+            },
+            dir,
+        )
+    }
+
+    /// Замок applier с пустым журналом вызовов (для GET-роутов он не используется).
+    fn users_applier(path: &Path) -> Mutex<ForceApplier<XrayCliApi<ApiRunner>>> {
+        Mutex::new(applier(
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            path,
+        ))
+    }
+
+    /// Контекст с настроенным применением (mock-порты вместо xray/systemd/awg).
+    fn users_ctx(dir: &Path, validator_ok: bool) -> (UsersCtx, Arc<AtomicUsize>) {
+        let lists_path = dir.join("lists.json");
+        std::fs::write(&lists_path, "{}").unwrap();
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let validates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = UsersCtx {
+            apply: Some(ApplyDeps {
+                lists_path,
+                config: dir.join("xray.json"),
+                unit: "vpn-chain-xray".to_string(),
+                xray_bin: PathBuf::from("xray"),
+                validators: Arc::new(StubValidatorProvider {
+                    ok: validator_ok,
+                    calls: Arc::clone(&validates),
+                }),
+                restarters: Arc::new(StubRestarterProvider {
+                    calls: Arc::clone(&restarts),
+                    fail: false,
+                }),
+                runner: Arc::new(CountingRunner::default()),
+            }),
+            sub_base: Some("https://vpn.example.org:8443/ctl-sub".to_string()),
+        };
+        (ctx, restarts)
+    }
+
+    fn post_users(target: &str, body: &str, shared: &Shared, ctx: &UsersCtx, path: &Path) -> Reply {
+        let lock = users_applier(path);
+        route_ctx("POST", target, body, shared, &lock, path, ctx)
+    }
+
+    #[test]
+    fn users_tab_lists_accounts_and_escapes_names() {
+        let (temp, dir) = users_state("tab");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        let reply = route_ctx(
+            "GET",
+            "/frag/users",
+            "",
+            &shared,
+            &users_applier(&temp.path),
+            &temp.path,
+            &ctx,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("Алиса"));
+        assert!(reply.body.contains("user-1-reality"));
+        assert!(reply.body.contains("10.9.0.3"));
+        // имя с HTML не проходит сырым
+        assert!(!reply.body.contains("<script>x</script>"));
+        assert!(reply.body.contains("&lt;script&gt;"));
+        // отключённая учётка помечена, uuid усечён
+        assert!(reply.body.contains("отключена"));
+        assert!(reply.body.contains("11111111…"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn users_tab_without_apply_shows_readonly_notice() {
+        let (temp, dir) = users_state("tab-ro");
+        let shared = shared();
+        let reply = route(
+            "GET",
+            "/frag/users",
+            "",
+            &shared,
+            &users_applier(&temp.path),
+            &temp.path,
+        );
+        assert!(reply.body.contains("Применение из панели не настроено"));
+        assert!(!reply.body.contains("action/users-apply"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_add_requires_nonce_and_keeps_state() {
+        let (temp, dir) = users_state("nonce");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        let before = crate::cli::load_state(&temp.path).unwrap().users.len();
+
+        let reply = post_users("/action/user-add", "name=Glob", &shared, &ctx, &temp.path);
+        assert_eq!(reply.status, 403);
+        assert_eq!(
+            crate::cli::load_state(&temp.path).unwrap().users.len(),
+            before
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_add_generates_identity_and_marks_pending() {
+        let (temp, dir) = users_state("add");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+
+        let reply = post_users(
+            "/action/user-add",
+            &format!("nonce={}&name=Вова", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        let state = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(state.users.len(), 3);
+        let added = state.find_user("Вова").expect("добавлен");
+        assert_eq!(added.id, 3);
+        assert_eq!(added.awg_address.to_string(), "10.9.0.4");
+        assert_eq!(added.reality_uuid.len(), 36);
+        assert_eq!(added.awg_public_key.len(), 44);
+        // приватного ключа клиента в состоянии нет
+        let raw = std::fs::read_to_string(&temp.path).unwrap();
+        assert!(!raw.contains("PrivateKey"));
+        // вкладка показала причину и признак неприменённого
+        assert!(reply.body.contains("добавлен Вова"));
+        assert!(reply.body.contains("не применено"));
+        assert_eq!(shared.pending_ops(true), Some(1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_add_rejects_duplicate_name_without_state_change() {
+        let (temp, dir) = users_state("dup");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        let before = std::fs::read_to_string(&temp.path).unwrap();
+
+        let reply = post_users(
+            "/action/user-add",
+            &format!("nonce={}&name=Алиса", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert!(reply.body.contains("состояние не изменено"));
+        assert!(reply.body.contains("уже существует"));
+        assert_eq!(std::fs::read_to_string(&temp.path).unwrap(), before);
+        assert_eq!(shared.pending_ops(true), Some(0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_toggle_keeps_identity_and_remove_revokes_subscription() {
+        let (temp, dir) = users_state("toggle");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        let before = crate::cli::load_state(&temp.path).unwrap().users[0].clone();
+
+        post_users(
+            "/action/user-disable",
+            &format!("nonce={}&user=1", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        let disabled = crate::cli::load_state(&temp.path).unwrap().users[0].clone();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.reality_uuid, before.reality_uuid);
+        assert_eq!(disabled.awg_public_key, before.awg_public_key);
+
+        post_users(
+            "/action/user-enable",
+            &format!("nonce={}&user=Алиса", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert_eq!(crate::cli::load_state(&temp.path).unwrap().users[0], before);
+
+        // отзыв: удаление + проверка, что /sub по его токену больше не отдаёт данные
+        let token = crate::users::new_sub_token().unwrap();
+        let mut st = crate::cli::load_state(&temp.path).unwrap();
+        st.users[0].sub_token = Some(token.clone());
+        crate::cli::save_state(&temp.path, &st).unwrap();
+        assert_eq!(
+            route(
+                "GET",
+                &format!("/sub/{token}"),
+                "",
+                &shared,
+                &users_applier(&temp.path),
+                &temp.path
+            )
+            .status,
+            200
+        );
+        post_users(
+            "/action/user-remove",
+            &format!("nonce={}&user=1", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert_eq!(crate::cli::load_state(&temp.path).unwrap().users.len(), 1);
+        assert_eq!(
+            route(
+                "GET",
+                &format!("/sub/{token}"),
+                "",
+                &shared,
+                &users_applier(&temp.path),
+                &temp.path
+            )
+            .status,
+            404
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_params_shows_connection_data_without_token_or_secrets() {
+        let (temp, dir) = users_state("params");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+
+        let reply = route_ctx(
+            "GET",
+            "/frag/user-params?user=1",
+            "",
+            &shared,
+            &users_applier(&temp.path),
+            &temp.path,
+            &ctx,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply
+            .body
+            .contains("vless://11111111-1111-1111-1111-111111111111"));
+        assert!(reply.body.contains("flow=xtls-rprx-vision"));
+        assert!(reply.body.contains("PublicKey"));
+        assert!(reply.body.contains("Подписка не выпускалась"));
+        // ни приватных ключей, ни секрета входа
+        let state = crate::cli::load_state(&temp.path).unwrap();
+        assert!(!reply.body.contains(&state.entrance.reality.private_key));
+        assert!(!reply
+            .body
+            .contains(&state.entrance.awg.as_ref().unwrap().private_key));
+        assert!(!reply.body.contains("PrivateKey"));
+        // чтение токена не выпускает
+        assert_eq!(state.users[0].sub_token, None);
+
+        assert_eq!(
+            route_ctx(
+                "GET",
+                "/frag/user-params",
+                "",
+                &shared,
+                &users_applier(&temp.path),
+                &temp.path,
+                &ctx
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            route_ctx(
+                "GET",
+                "/frag/user-params?user=99",
+                "",
+                &shared,
+                &users_applier(&temp.path),
+                &temp.path,
+                &ctx
+            )
+            .status,
+            404
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_sub_text_matches_subscription_route_and_token_reset_revokes() {
+        let (temp, dir) = users_state("sub");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+
+        let reply = post_users(
+            "/action/user-sub",
+            &format!("nonce={}&user=1", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        let state = crate::cli::load_state(&temp.path).unwrap();
+        let token = state.users[0].sub_token.clone().expect("токен выпущен");
+        assert!(reply.body.contains(&format!("ctl-sub/{token}")));
+
+        // показанный текст == то, что отдаёт GET /sub/<token>
+        let served = route(
+            "GET",
+            &format!("/sub/{token}"),
+            "",
+            &shared,
+            &users_applier(&temp.path),
+            &temp.path,
+        );
+        assert_eq!(served.status, 200);
+        let body = html::escape(&served.body);
+        assert!(
+            reply.body.contains(&body),
+            "текст подписки разошёлся с /sub"
+        );
+        // выдача токена — не изменение конфига: признак «не применено» не вырос
+        assert_eq!(shared.pending_ops(true), Some(0));
+
+        let reply = post_users(
+            "/action/user-token-reset",
+            &format!("nonce={}&user=1", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        let new_token = crate::cli::load_state(&temp.path).unwrap().users[0]
+            .sub_token
+            .clone()
+            .expect("новый токен");
+        assert_ne!(new_token, token);
+        assert!(reply.body.contains(&new_token));
+        assert_eq!(
+            route(
+                "GET",
+                &format!("/sub/{token}"),
+                "",
+                &shared,
+                &users_applier(&temp.path),
+                &temp.path
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            route(
+                "GET",
+                &format!("/sub/{new_token}"),
+                "",
+                &shared,
+                &users_applier(&temp.path),
+                &temp.path
+            )
+            .status,
+            200
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn users_apply_writes_config_and_clears_pending() {
+        let (temp, dir) = users_state("apply");
+        let shared = shared();
+        let (ctx, restarts) = users_ctx(&dir, true);
+        post_users(
+            "/action/user-add",
+            &format!("nonce={}&name=Glob", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert_eq!(shared.pending_ops(true), Some(1));
+        assert!(!temp.force_path.exists(), "конфиг до применения не пишется");
+
+        let reply = post_users(
+            "/action/users-apply",
+            &format!("nonce={}", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert!(reply.body.contains("конфиг применён"), "{}", reply.body);
+        assert!(!reply.body.contains("не применено"));
+        assert!(reply.body.contains("Конфиг соответствует состоянию"));
+        assert_eq!(shared.pending_ops(true), Some(0));
+        assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let written = std::fs::read_to_string(&temp.force_path).unwrap();
+        let state = crate::cli::load_state(&temp.path).unwrap();
+        assert!(written.contains(&state.users[2].reality_uuid));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn users_apply_failure_keeps_working_config() {
+        let (temp, dir) = users_state("apply-fail");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        // конфиг «на диске» — рендер ДО добавления учётки: применение обязано
+        // увидеть отличие и позвать валидатор (иначе оно «не изменился» и выход)
+        let old = crate::render::render(
+            &crate::cli::load_state(&temp.path).unwrap(),
+            &crate::render::Lists::default(),
+        )
+        .unwrap();
+        std::fs::write(&temp.force_path, &old).unwrap();
+        post_users(
+            "/action/user-add",
+            &format!("nonce={}&name=Glob", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+
+        let (bad_ctx, _) = users_ctx(&dir, false);
+        let reply = post_users(
+            "/action/users-apply",
+            &format!("nonce={}", shared.nonce()),
+            &shared,
+            &bad_ctx,
+            &temp.path,
+        );
+        assert!(reply.body.contains("конфиг не применён"), "{}", reply.body);
+        assert!(
+            reply.body.contains("не применено"),
+            "признак обязан остаться"
+        );
+        assert_eq!(std::fs::read_to_string(&temp.force_path).unwrap(), old);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn users_apply_is_single_flight() {
+        let (temp, dir) = users_state("apply-busy");
+        let shared = shared();
+        let (ctx, restarts) = users_ctx(&dir, true);
+        assert!(shared.try_begin_apply(), "первый захват проходит");
+        let reply = post_users(
+            "/action/users-apply",
+            &format!("nonce={}", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert!(reply.body.contains("уже выполняется"));
+        assert_eq!(restarts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        shared.end_apply(true);
+        assert_eq!(shared.pending_ops(true), Some(0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn config_matches_ignores_null_and_formatting() {
+        assert!(config_matches(r#"{"a":1,"b":null}"#, "{\n  \"a\": 1\n}"));
+        assert!(!config_matches(r#"{"a":1}"#, r#"{"a":2}"#));
+        assert!(!config_matches("не json", "{}"));
+    }
+
+    #[test]
+    fn stub_page_without_snapshot_still_carries_nonce() {
+        // Источники недоступны (снимка нет) — вкладка «Пользователи» всё равно
+        // должна уметь писать: заглушка несёт носитель страницы.
+        let temp = temp_state("stub-nonce");
+        let shared = shared();
+        let reply = route(
+            "GET",
+            "/",
+            "",
+            &shared,
+            &users_applier(&temp.path),
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("ещё не прочитаны"));
+        assert!(
+            reply.body.contains(shared.nonce()),
+            "носитель страницы потерян"
+        );
+
+        // и POST-действие в этом состоянии проходит
+        let dir = temp.path.parent().unwrap();
+        let (ctx, _) = users_ctx(dir, true);
+        let reply = post_users(
+            "/action/user-add",
+            &format!("nonce={}&name=Ждун", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert_eq!(reply.status, 200);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -5,53 +5,53 @@
 
 ## 1. Чтение: вкладка и параметры
 
-- [ ] 1.1 `GET /frag/users`: таблица пользователей из `state.json` (id, имя,
+- [x] 1.1 `GET /frag/users`: таблица пользователей из `state.json` (id, имя,
       флаг, адрес пира, `user-<id>-reality`, признак подписки) + пустое
       состояние. Проверка: тесты `route()` (200, содержимое, пустой список,
       экранирование имён).
-- [ ] 1.2 Кнопка/вкладка в `html::page` (пятый таб + `#pane`), стиль в
+- [x] 1.2 Кнопка/вкладка в `html::page` (пятый таб + `#pane`), стиль в
       `assets/panel.css` без дублей селекторов. Проверка: тест каркаса
       страницы + существующий `tests/panel_templates.rs`.
-- [ ] 1.3 `GET /frag/user-params?user=<имя|id>`: vless-ссылка + параметры
+- [x] 1.3 `GET /frag/user-params?user=<имя|id>`: vless-ссылка + параметры
       AWG-входа (`crate::users::reality_link`/`subscription_text`), 404 на
       неизвестного, без создания токена. Проверка: тесты роута (содержимое,
       отсутствие `PrivateKey`, токен не появился).
 
 ## 2. Запись: операции над пользователями
 
-- [ ] 2.1 `POST /action/user-add` (name, опц. `--public-key`-ключ клиента) +
+- [x] 2.1 `POST /action/user-add` (name, опц. `--public-key`-ключ клиента) +
       `user-rename` — через `crate::users`, nonce как у пинов, отказ =
       уведомление без записи state. Проверка: тесты (успех, дубль имени,
       пустое имя, нет nonce, состояние не изменилось при отказе).
-- [ ] 2.2 `POST /action/user-enable` / `user-disable` / `user-remove`.
+- [x] 2.2 `POST /action/user-enable` / `user-disable` / `user-remove`.
       Проверка: тесты (флаг меняется, identity сохранены, удаление + отсутствие
       токена в state, неизвестный пользователь).
-- [ ] 2.3 `POST /action/user-sub` (ленивый `ensure_sub_token`, ответ — URL +
+- [x] 2.3 `POST /action/user-sub` (ленивый `ensure_sub_token`, ответ — URL +
       текст подписки) и `POST /action/user-token-reset`. Проверка: тесты
       (токен стабилен, reset меняет путь, старый токен → `GET /sub/<старый>`
       отдаёт 404).
 
 ## 3. Применение к живому входу
 
-- [ ] 3.1 Флаги `panel serve`: `--config`, `--unit`, `--xray`, `--lists`
+- [x] 3.1 Флаги `panel serve`: `--config`, `--unit`, `--xray`, `--lists`
       (без `--config` режим «только чтение», кнопка не показывается).
       Проверка: тесты разбора CLI + тест `run`/`run_with_runner` на mock-портах.
-- [ ] 3.2 `POST /action/users-apply`: `apply()` + `apply_awg()` под `Mutex`
+- [x] 3.2 `POST /action/users-apply`: `apply()` + `apply_awg()` под `Mutex`
       в `Shared`, ответ — снятый/сохранённый признак и причина ошибки.
       Проверка: тесты на mock-валидаторе/рестартере/раннере (успех, отказ
       валидатора → конфиг и юнит не тронуты, повторное нажатие во время
       применения).
-- [ ] 3.3 Признак неприменённых изменений: `AtomicUsize` успешных операций +
+- [x] 3.3 Признак неприменённых изменений: `AtomicUsize` успешных операций +
       сверка `render(state, lists)` с файлом конфига при старте. Проверка:
       тесты (после add — признак есть, после apply — нет; при старте с
       расходящимся файлом — есть).
 
 ## 4. Безопасность и приёмка
 
-- [ ] 4.1 Тест-страховка: в ответах `/frag/users`, `/frag/user-params`,
+- [x] 4.1 Тест-страховка: в ответах `/frag/users`, `/frag/user-params`,
       `user-sub` нет подстрок `PrivateKey`, `private_key`, пароля панели,
       токенов API; все ответы экранированы. Проверка: юнит-тесты роутов.
-- [ ] 4.2 Обновить `docs/panel.md` (вкладка, операции, признак, требования к
+- [x] 4.2 Обновить `docs/panel.md` (вкладка, операции, признак, требования к
       флагам) и `docs/users.md` (что делает CLI, а что панель); `config/
       vpn-chain-panel.service.tpl` — аргументы `--config/--unit/--xray/--lists`.
       Проверка: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`,

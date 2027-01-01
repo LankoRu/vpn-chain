@@ -10,7 +10,6 @@
 //! замена. При ошибке состояние остаётся прежним.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::str::FromStr;
 
 use thiserror::Error;
 
@@ -330,12 +329,10 @@ fn hex_string(bytes: &[u8]) -> String {
 /// `pbk` выводится из приватного ключа входа (`x25519_public`); сам приватный
 /// ключ в строку не попадает. Порт входа — 443 (см. `render::reality_inbound`).
 pub fn reality_link(state: &State, user: &User) -> Result<String, UserError> {
-    let public_key = awg::x25519_public(&state.entrance.reality.private_key)
+    // pbk в начертании xray (url-safe, без `=`): с `=` клиент v26.11.9 падает на
+    // `Failed to build REALITY config: invalid "password"`.
+    let public_key = awg::reality_public_key(&state.entrance.reality.private_key)
         .map_err(|e| UserError::AwgKey(e.to_string()))?;
-    // Xray (`xray x25519`) оперирует pbk без выравнивания, и клиент v26.11.9
-    // отвергает ключ с `=`: `Failed to build REALITY config: invalid
-    // "password"`. Ссылка отдаётся в том же начертании, что печатает xray.
-    let public_key = public_key.trim_end_matches('=').to_string();
     let short_id = state
         .entrance
         .reality
@@ -372,7 +369,7 @@ pub fn subscription_text(state: &State, user: &User) -> Result<String, UserError
     // Блок AWG — по возможности: битый ключ входа или невалидное состояние
     // не должны лишать пользователя ссылки Reality (она уже в тексте).
     if state.entrance.awg.is_some() {
-        match awg::entrance_client_params(state, &user.name, default_dns(state)) {
+        match awg::entrance_client_params(state, &user.name, DEFAULT_AWG_DNS) {
             Ok(params) => {
                 out.push_str("\n# AmneziaWG 3.1 — параметры входа (ключи генерирует клиент):\n");
                 for line in params.lines() {
@@ -392,10 +389,9 @@ pub fn subscription_text(state: &State, user: &User) -> Result<String, UserError
     Ok(out)
 }
 
-/// DNS туннеля для подписки: тот же дефолт, что у `awg client`.
-fn default_dns(_state: &State) -> IpAddr {
-    IpAddr::from_str("77.88.8.8").expect("константа корректна")
-}
+/// DNS туннеля в выдаваемых параметрах AWG — тот же дефолт, что у `awg client`
+/// (оператор меняет его только при выпуске конфига в CLI).
+pub const DEFAULT_AWG_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8));
 
 /// Кодирует якорь ссылки (имя пользователя может содержать пробелы/кириллицу).
 fn encode_fragment(value: &str) -> String {

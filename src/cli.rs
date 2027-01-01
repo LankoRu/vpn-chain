@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -416,6 +416,18 @@ pub enum PanelCommand {
         /// изменении пинов из панели (`xray api adrules`, без рестарта xray).
         #[arg(long, default_value = "/etc/vpn-chain/lists.json")]
         lists: PathBuf,
+        /// Путь xray-конфига: включает на вкладке «Пользователи» кнопку
+        /// «Применить» (рендер → `xray run -test` → замена → рестарт юнита →
+        /// `awg apply`). Без него панель меняет только состояние.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Systemd-юнит xray для рестарта при применении.
+        #[arg(long, default_value = "xray")]
+        unit: String,
+        /// Основа публичного URL подписки (https://домен/ПРЕФИКС из
+        /// nginx-снаппета), чтобы панель показывала готовую ссылку.
+        #[arg(long)]
+        sub_base: Option<String>,
     },
     /// Напечатать снимок панели в JSON (скрипты, отладка, приёмка).
     Snapshot {
@@ -805,7 +817,7 @@ fn cmd_user(
                         &candidate,
                         &user.name,
                         private,
-                        DEFAULT_AWG_DNS,
+                        crate::users::DEFAULT_AWG_DNS,
                         crate::awg::DEFAULT_TUNNEL_ALLOWED_IPS,
                         crate::awg::DEFAULT_TUNNEL_KEEPALIVE_SECS,
                     )
@@ -956,9 +968,6 @@ fn cmd_user(
     }
     Ok(())
 }
-
-/// DNS туннеля по умолчанию — тот же, что у `awg client`.
-const DEFAULT_AWG_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8));
 
 /// Публичный URL подписки. Основа по умолчанию — домен входа на 443 (наружный
 /// слушатель; SNI-роутер nginx ведёт с него на loopback-vhost) с литералом
@@ -1265,6 +1274,9 @@ fn cmd_panel(state_path: &Path, command: PanelCommand) -> Result<()> {
             api,
             allow_non_loopback,
             lists,
+            config,
+            unit,
+            sub_base,
         } => crate::panel::serve(&crate::panel::PanelOptions {
             state_path: state_path.to_path_buf(),
             bind,
@@ -1272,6 +1284,9 @@ fn cmd_panel(state_path: &Path, command: PanelCommand) -> Result<()> {
             api,
             allow_non_loopback,
             lists_path: lists,
+            apply_config: config,
+            apply_unit: unit,
+            sub_base,
         }),
         PanelCommand::Snapshot { xray, api } => {
             let state = load_state(state_path)?;
@@ -1655,6 +1670,60 @@ mod tests {
             format!("{error:#}").contains("чтение конфига AmneziaWG"),
             "неожиданная ошибка: {error:#}"
         );
+    }
+
+    #[test]
+    fn parses_panel_serve_apply_flags() {
+        // Применение из панели включается только явным --config
+        let cli = Cli::try_parse_from(["vpn-chain", "panel", "serve"]).unwrap();
+        match cli.command {
+            Command::Panel {
+                command:
+                    PanelCommand::Serve {
+                        config,
+                        unit,
+                        sub_base,
+                        ..
+                    },
+            } => {
+                assert_eq!(config, None);
+                assert_eq!(unit, "xray");
+                assert_eq!(sub_base, None);
+            }
+            other => panic!("ожидался panel serve, получено {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "vpn-chain",
+            "panel",
+            "serve",
+            "--config",
+            "/etc/vpn-chain/xray.json",
+            "--unit",
+            "vpn-chain-xray",
+            "--sub-base",
+            "https://entry.example/ctl-sub",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Panel {
+                command:
+                    PanelCommand::Serve {
+                        config,
+                        unit,
+                        sub_base,
+                        ..
+                    },
+            } => {
+                assert_eq!(
+                    config,
+                    Some(std::path::PathBuf::from("/etc/vpn-chain/xray.json"))
+                );
+                assert_eq!(unit, "vpn-chain-xray");
+                assert_eq!(sub_base.as_deref(), Some("https://entry.example/ctl-sub"));
+            }
+            other => panic!("ожидался panel serve, получено {other:?}"),
+        }
     }
 
     #[test]

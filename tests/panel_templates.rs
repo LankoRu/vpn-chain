@@ -47,6 +47,10 @@ fn panel_unit_runs_serve_and_keeps_state_writable() {
         "юнит блокирует запись состояния: {active:?}"
     );
     assert!(unit.contains("ReadWritePaths=/run/vpn-chain /var/log/vpn-chain /etc/vpn-chain"));
+    // M5: применение конфига из вкладки «Пользователи» требует цели и юнита
+    assert!(unit.contains("--config /etc/vpn-chain/xray.json"));
+    assert!(unit.contains("--unit vpn-chain-xray"));
+    assert!(unit.contains("--lists /etc/vpn-chain/lists.json"));
     // юнит не слушает наружу: адрес только в комментарии/по умолчанию
     assert!(!unit.contains("--bind 0.0.0.0"));
 }
@@ -65,11 +69,38 @@ fn nginx_fragment_protects_and_proxies_to_loopback() {
 }
 
 #[test]
+fn subscription_fragment_proxies_only_tokens_to_loopback() {
+    let conf = repo_file("config/nginx-sub-location.conf.tpl");
+    // наружу проксируется ровно токен из 32 hex, и только на loopback панели
+    assert!(conf.contains("[0-9a-f]{32})"));
+    assert!(conf.contains("proxy_pass http://127.0.0.1:8787/sub/$sub_token"));
+    // секрет — сам токен: базовой аутентификации нет, зато есть лимит и отключение лога
+    assert!(!conf.contains("auth_basic_user_file"));
+    assert!(conf.contains("limit_req zone=vpn_chain_sub"));
+    assert!(conf.contains("access_log off"));
+    // прочие пути префикса закрыты, заполнители вместо реальных значений
+    assert!(conf.contains("return 404"));
+    assert!(conf.contains("SUB_PREFIX"));
+    assert!(conf.contains("RU_DOMAIN"));
+}
+
+#[test]
 fn deploy_templates_do_not_leak_addresses_or_secrets() {
     let infra_markers = infra_markers();
     for rel in [
         "config/vpn-chain-panel.service.tpl",
         "config/nginx-panel-location.conf.tpl",
+        "config/nginx-sub-location.conf.tpl",
+        "docs/users.md",
+        "docs/panel.md",
+        "src/users.rs",
+        "tests/users.rs",
+        "openspec/changes/m9-panel-users/proposal.md",
+        "openspec/changes/m9-panel-users/design.md",
+        "openspec/changes/m9-panel-users/specs/control-panel/spec.md",
+        "openspec/changes/m9-panel-users/tasks.md",
+        "openspec/changes/m5-users-stats/proposal.md",
+        "openspec/changes/m5-users-stats/design.md",
         "assets/panel.css",
         "src/panel/mod.rs",
         "src/panel/status.rs",

@@ -70,10 +70,44 @@ fn decode_key(value: &str) -> Result<[u8; 32], AwgConfigError> {
     Ok(array)
 }
 
+/// base64url → обычные 32 байта ключа x25519.
+///
+/// Xray (v26.11.9) печатает ключи Reality в base64url без выравнивания:
+/// `xray x25519` выдаёт `-`/`_` вместо `+`/`/` (видно по `PrivateKey:`/
+/// `Password (PublicKey):`). AmneziaWG и состояние AWG-ключей используют
+/// каноничный base64, поэтому оба алфавита принимаются здесь, а наружу
+/// Reality-ключи отдаются в url-safe (`reality_public_key`).
+fn decode_key_any_alphabet(value: &str) -> Result<[u8; 32], AwgConfigError> {
+    let trimmed = value.trim();
+    let standard: String = trimmed
+        .chars()
+        .map(|ch| match ch {
+            '-' => '+',
+            '_' => '/',
+            other => other,
+        })
+        .collect();
+    decode_key(&standard)
+}
+
+/// Публичный ключ Reality (`pbk`) из приватного ключа входа: url-safe base64
+/// без выравнивания — ровно в том начертании, которое печатает `xray x25519` и
+/// которое принимают клиенты Xray.
+pub fn reality_public_key(private_key: &str) -> Result<String, AwgConfigError> {
+    use base64::{engine::general_purpose::URL_SAFE, Engine as _};
+
+    let secret = StaticSecret::from(decode_key_any_alphabet(private_key)?);
+    Ok(URL_SAFE
+        .encode(PublicKey::from(&secret).as_bytes())
+        .trim_end_matches('=')
+        .to_string())
+}
+
 /// Публичный ключ x25519 из приватного (оба — base64). Чистая операция:
-/// нужен, чтобы не хранить публичный ключ входа в состоянии.
+/// нужен, чтобы не хранить публичный ключ входа в состоянии. Принимает и
+/// каноничный base64, и url-safe (ключи Xray).
 pub fn x25519_public(private_key: &str) -> Result<String, AwgConfigError> {
-    let secret = StaticSecret::from(decode_key(private_key)?);
+    let secret = StaticSecret::from(decode_key_any_alphabet(private_key)?);
     Ok(BASE64.encode(PublicKey::from(&secret).as_bytes()))
 }
 
@@ -454,6 +488,30 @@ mod tests {
         assert_eq!(
             x25519_public(&BASE64.encode([7u8; 31])).unwrap_err(),
             AwgConfigError::InvalidKey
+        );
+    }
+
+    #[test]
+    fn reality_public_key_is_url_safe_and_unpadded() {
+        use base64::engine::general_purpose::URL_SAFE;
+        // 32 байта 0xff: в каноничном base64 это одни `/`, в url-safe — `_`
+        let private_urlsafe = URL_SAFE
+            .encode([0xffu8; 32])
+            .trim_end_matches('=')
+            .to_string();
+        assert!(private_urlsafe.contains('_') && !private_urlsafe.contains('/'));
+        let public = reality_public_key(&private_urlsafe).expect("pbk");
+        // начертание как у `xray x25519`: без `=`, без `+` и `/`
+        assert!(!public.contains('='), "{public}");
+        assert!(!public.contains('+') && !public.contains('/'), "{public}");
+        assert_eq!(public.len(), 43);
+        // тот же ключ в каноничном base64 даёт тот же pbk
+        let private_std = BASE64.encode([0xffu8; 32]);
+        assert_eq!(reality_public_key(&private_std).unwrap(), public);
+        // и x25519_public (AWG-начертание) читает оба алфавита
+        assert_eq!(
+            x25519_public(&private_urlsafe).unwrap(),
+            x25519_public(&private_std).unwrap()
         );
     }
 

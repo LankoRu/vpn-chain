@@ -58,6 +58,12 @@ pub struct Shared {
     wake: Arc<Mutex<Instant>>,
     dirty: Arc<std::sync::atomic::AtomicBool>,
     nonce: Arc<String>,
+    /// Успешные операции над пользователями, не применённые к живому входу.
+    pending_ops: Arc<std::sync::atomic::AtomicUsize>,
+    /// Конфиг на диске расходится с состоянием (проверка при старте).
+    divergent: Arc<std::sync::atomic::AtomicBool>,
+    /// Применение идёт (защита от двойного нажатия и параллельных).
+    applying: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Shared {
@@ -69,6 +75,52 @@ impl Shared {
             wake: Arc::new(Mutex::new(Instant::now())),
             dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             nonce: Arc::new(nonce),
+            pending_ops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            divergent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            applying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Отметить успешную операцию над пользователем (конфиг ещё не меняли).
+    pub fn note_user_op(&self) {
+        self.pending_ops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Пометить, что конфиг на диске не соответствует состоянию.
+    pub fn set_divergent(&self, value: bool) {
+        self.divergent
+            .store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Сколько изменений пользователей ожидают применения (None — применение
+    /// из панели не настроено, показывать баннер нечего).
+    #[must_use]
+    pub fn pending_ops(&self, apply_enabled: bool) -> Option<usize> {
+        if !apply_enabled {
+            return None;
+        }
+        let ops = self.pending_ops.load(std::sync::atomic::Ordering::Relaxed);
+        let divergent = self.divergent.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        Some(ops.max(divergent))
+    }
+
+    /// Применение уже выполняется другим запросом.
+    #[must_use]
+    pub fn try_begin_apply(&self) -> bool {
+        !self
+            .applying
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Завершить применение (успех — сбросить признак, отказ — оставить).
+    pub fn end_apply(&self, applied: bool) {
+        self.applying
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if applied {
+            self.pending_ops
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            self.set_divergent(false);
         }
     }
 
@@ -154,6 +206,14 @@ pub struct PanelOptions {
     /// Путь к `lists.json`: из него панель перерендеривает routing при
     /// изменении пинов (живая замена через `xray api adrules`).
     pub lists_path: PathBuf,
+    /// Путь xray-конфига для кнопки «Применить» на вкладке «Пользователи».
+    /// `None` — применение из панели выключено, вкладка меняет только состояние.
+    pub apply_config: Option<PathBuf>,
+    /// Systemd-юнит xray для рестарта при применении.
+    pub apply_unit: String,
+    /// Основа публичного URL подписки (`https://домен/ПРЕФИКС`); без неё
+    /// панель показывает путь `/sub/<token>` без домена.
+    pub sub_base: Option<String>,
 }
 
 impl Default for PanelOptions {
@@ -165,6 +225,9 @@ impl Default for PanelOptions {
             api: "127.0.0.1:10085".to_string(),
             allow_non_loopback: false,
             lists_path: PathBuf::from("/etc/vpn-chain/lists.json"),
+            apply_config: None,
+            apply_unit: "xray".to_string(),
+            sub_base: None,
         }
     }
 }
@@ -287,6 +350,36 @@ pub fn serve(opts: &PanelOptions) -> anyhow::Result<()> {
     };
     let worker_force = StdMutex::new(force);
 
+    // Вкладка «Пользователи»: применение конфига возможно, если оператор явно
+    // указал --config (иначе панель меняет только состояние).
+    let users_ctx = opts.apply_config.as_ref().map(|config| server::UsersCtx {
+        apply: Some(server::ApplyDeps {
+            lists_path: opts.lists_path.clone(),
+            config: config.clone(),
+            unit: opts.apply_unit.clone(),
+            xray_bin: opts.xray_bin.clone(),
+            validators: Arc::new(crate::cli::SystemValidatorProvider),
+            restarters: Arc::new(crate::cli::SystemRestarterProvider),
+            runner: Arc::new(SystemCommandRunner),
+        }),
+        sub_base: opts.sub_base.clone(),
+    });
+    if let Some(ctx) = users_ctx.as_ref() {
+        // Расхождение конфига на диске с состоянием (правки были сделаны в CLI) — тоже
+        // «не применено»: иначе панель обещала бы актуальный вход.
+        let divergent = match (
+            crate::cli::load_lists(Some(&ctx.apply.as_ref().expect("deps").lists_path)),
+            std::fs::read_to_string(&ctx.apply.as_ref().expect("deps").config),
+        ) {
+            (Ok(lists), Ok(on_disk)) => match crate::render::render(&state, &lists) {
+                Ok(rendered) => !server::config_matches(&rendered, &on_disk),
+                Err(_) => true,
+            },
+            _ => true,
+        };
+        shared.set_divergent(divergent);
+    }
+
     // --- быстрый поток: хвост access-лога
     {
         let tailer = Arc::clone(&tailer);
@@ -347,7 +440,14 @@ pub fn serve(opts: &PanelOptions) -> anyhow::Result<()> {
     let listener = tiny_http::Server::http(addr)
         .map_err(|e| anyhow::anyhow!("прослушивание `{bind}`: {e}"))?;
     eprintln!("panel: слушает http://{bind}/ (доступ через nginx с auth_basic)");
-    server::run(&listener, &shared, &worker_force, &state_path)?;
+    let empty_ctx = server::UsersCtx::default();
+    server::run(
+        &listener,
+        &shared,
+        &worker_force,
+        &state_path,
+        users_ctx.as_ref().unwrap_or(&empty_ctx),
+    )?;
     Ok(())
 }
 

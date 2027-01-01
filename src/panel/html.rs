@@ -43,7 +43,7 @@ fn pane(path: &str, interval_ms: u64, inner: &str) -> String {
     )
 }
 
-/// Каркас страницы: вкладки («Выходы», «Подключения», «Онлайн») и одна
+/// Каркас страницы: вкладки («Выходы», «Пины», «Пользователи», «Подключения», «Онлайн») и одна
 /// область контента. Каждая вкладка грузит свой фрагмент, который дальше
 /// опрашивает себя сам; переключение не перезагружает страницу.
 pub fn page(nonce: &str, ttl_secs: u64) -> String {
@@ -68,6 +68,7 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
 <nav class="tabs" role="tablist">
   <button class="tab" role="tab" aria-selected="false" data-tab="channels" hx-get="frag/channels" hx-target="#pane" hx-swap="innerHTML">Выходы</button>
   <button class="tab" role="tab" aria-selected="false" data-tab="pins" hx-get="frag/pins" hx-target="#pane" hx-swap="innerHTML">Пины</button>
+  <button class="tab" role="tab" aria-selected="false" data-tab="users" hx-get="frag/users" hx-target="#pane" hx-swap="innerHTML">Пользователи</button>
   <button class="tab" role="tab" aria-selected="false" data-tab="conns" hx-get="frag/conns" hx-target="#pane" hx-swap="innerHTML">Подключения</button>
   <button class="tab" role="tab" aria-selected="false" data-tab="online" hx-get="frag/online" hx-target="#pane" hx-swap="innerHTML">Онлайн</button>
 </nav>
@@ -551,6 +552,268 @@ pub fn pins_view(
     }
     out.push_str("</tbody></table></div>");
     pane_static(&out)
+}
+
+/// Уведомление над таблицей (тот же приём, что у пинов).
+pub struct Notice {
+    pub ok: bool,
+    pub text: String,
+}
+
+/// Контекст вкладки «Пользователи».
+pub struct UsersPanel {
+    /// Результат последнего действия (или причина отказа).
+    pub notice: Option<Notice>,
+    /// Сколько операций над учётками не применено к живому входу. `None` —
+    /// применение из панели не настроено (`panel serve` без `--config`).
+    pub pending: Option<usize>,
+    /// Можно ли нажать «применить» (есть `--config`).
+    pub apply_enabled: bool,
+    /// Настроен ли AWG-вход: без него состояние с пользователями невалидно.
+    pub awg_ready: bool,
+}
+
+/// Вкладка «Пользователи»: список учёток, добавление, отзыв и выдача
+/// параметров подключения. Фрагмент статичный (без самоопроса): действия
+/// возвращают свежую таблицу, а опрос перезаписал бы открытый блок параметров.
+pub fn users_view(users: &[crate::state::User], panel: UsersPanel) -> String {
+    let mut out = String::new();
+    out.push_str(r##"<div class="card-title"><h2>Пользователи</h2>"##);
+    out.push_str(&format!(
+        r##"<span class="meta">{} · одна учётка = одно устройство на каждый вход</span>"##,
+        users.len()
+    ));
+    out.push_str("</div>");
+    if let Some(note) = &panel.notice {
+        let class = if note.ok { "notice ok" } else { "notice warn" };
+        let mark = if note.ok { "✓" } else { "⚠" };
+        out.push_str(&format!(
+            r##"<p class="{class}">{mark} {}</p>"##,
+            escape(&note.text)
+        ));
+    }
+    if !panel.awg_ready {
+        out.push_str(
+            r##"<p class="notice warn">⚠ Параметры AWG-входа (entrance.awg) не заданы: состояние \
+             с пользователями без них невалидно, добавление недоступно.</p>"##,
+        );
+    }
+    out.push_str(&users_pending(&panel));
+    // Форма добавления: identity генерируются на сервере, приватный ключ
+    // клиента в состояние не попадает.
+    let disabled = if panel.awg_ready { "" } else { " disabled" };
+    out.push_str(&format!(
+        r##"<form class="pin-form" method="post" action="action/user-add" \
+         hx-post="action/user-add" hx-target="#pane" hx-swap="innerHTML">\
+         <input type="hidden" name="nonce" value="{{nonce}}">\
+         <input type="text" name="name" placeholder="имя учётки (устройство)" required \
+         maxlength="64" autocomplete="off" spellcheck="false" aria-label="имя пользователя">\
+         <input type="text" name="public_key" placeholder="опционально: публичный ключ клиента" \
+         maxlength="64" autocomplete="off" spellcheck="false" aria-label="публичный ключ AWG">\
+         <button type="submit" class="btn primary"{disabled}>Добавить</button></form>"##,
+    ));
+    if users.is_empty() {
+        out.push_str(r##"<p class="muted">Учётных записей нет.</p>"##);
+        return pane_static(&out);
+    }
+    out.push_str(
+        r##"<div class="scroll"><table class="users"><thead><tr><th class="num">id</th>\
+         <th>имя</th><th>статус</th><th>адрес AWG</th><th>Reality</th><th>подписка</th>\
+         <th class="num">удалить</th></tr></thead><tbody>"##,
+    );
+    for user in users {
+        out.push_str(&users_row(user));
+    }
+    out.push_str("</tbody></table></div>");
+    out.push_str(
+        r##"<p class="muted small">Готовый конфиг AmneziaWG с ключом, сгенерированным на сервере, \
+         выдаёт только CLI (<code>vpn-chain awg client</code>) — это ротация identity. \
+         Правки ниже меняют <code>state.json</code>; к живому входу они применяются кнопкой выше.</p>"##,
+    );
+    pane_static(&out)
+}
+
+/// Баннер неприменённых изменений + кнопка применения (или объяснение, почему
+/// кнопки нет).
+fn users_pending(panel: &UsersPanel) -> String {
+    match panel.pending {
+        Some(count) if count > 0 => {
+            let mut out = format!(
+                r##"<p class="notice warn">⚠ {} не применено к живому входу: xray и AWG работают \
+                 со старым набором учётных записей.</p>"##,
+                pending_words(count)
+            );
+            if panel.apply_enabled {
+                out.push_str(
+                    r##"<form class="pin-form" method="post" action="action/users-apply" \
+                     hx-post="action/users-apply" hx-target="#pane" hx-swap="innerHTML" \
+                     hx-confirm="Применить конфиг? Активные сессии будут сброшены (~2 с).">\
+                     <input type="hidden" name="nonce" value="{nonce}">\
+                     <button type="submit" class="btn primary">Применить к входу</button>\
+                     <span class="muted small">рендер → <code>xray run -test</code> → замена файла → \
+                     рестарт юнита → <code>awg apply</code></span></form>"##,
+                );
+            }
+            out
+        }
+        Some(_) => r##"<p class="muted small">Конфиг соответствует состоянию.</p>"##.to_string(),
+        None => {
+            r##"<p class="muted small">Применение из панели не настроено (<code>panel serve</code> \
+         без <code>--config</code>): меняется только состояние, конфиг применяй CLI.</p>"##
+                .to_string()
+        }
+    }
+}
+
+/// «2 изменения», «5 изменений» — чтобы не писать «2 изменения изменения».
+fn pending_words(count: usize) -> String {
+    let word = match count % 100 {
+        11..=14 => "изменений",
+        _ => match count % 10 {
+            1 => "изменение",
+            2..=4 => "изменения",
+            _ => "изменений",
+        },
+    };
+    format!("{count} {word}")
+}
+
+/// Строка таблицы пользователя + строка с блоком параметров под ней.
+fn users_row(user: &crate::state::User) -> String {
+    let id = user.id;
+    let name = escape(&user.name);
+    let badge = if user.enabled {
+        r##"<span class="badge ok">включена</span>"##
+    } else {
+        r##"<span class="badge dead">отключена</span>"##
+    };
+    let (toggle, toggle_label) = if user.enabled {
+        ("action/user-disable", "Отключить")
+    } else {
+        ("action/user-enable", "Включить")
+    };
+    let sub = match &user.sub_token {
+        Some(_) => r##"<span class="badge ok">выдана</span>"##,
+        None => r##"<span class="badge unknown">нет</span>"##,
+    };
+    format!(
+        r##"<tr><td class="num">{id}</td>\
+         <td><span class="user-name">{name}</span>{rename}</td>\
+         <td>{badge}\
+         <form class="inline" method="post" action="{toggle}" hx-post="{toggle}" \
+         hx-target="#pane" hx-swap="innerHTML">\
+         <input type="hidden" name="nonce" value="{{nonce}}">\
+         <input type="hidden" name="user" value="{id}">\
+         <button type="submit" class="btn ghost">{toggle_label}</button></form></td>\
+         <td><code>{addr}</code></td>\
+         <td><code>user-{id}-reality</code><div class="tag"><code>{uuid}</code></div></td>\
+         <td>{sub}\
+         <form class="inline" method="post" action="action/user-sub" hx-post="action/user-sub" \
+         hx-target="#up-{id}" hx-swap="innerHTML">\
+         <input type="hidden" name="nonce" value="{{nonce}}">\
+         <input type="hidden" name="user" value="{id}">\
+         <button type="submit" class="btn ghost">подписка</button></form>\
+         <form class="inline" method="post" action="action/user-token-reset" \
+         hx-post="action/user-token-reset" hx-target="#up-{id}" hx-swap="innerHTML">\
+         <input type="hidden" name="nonce" value="{{nonce}}">\
+         <input type="hidden" name="user" value="{id}">\
+         <button type="submit" class="btn ghost" title="старый URL перестанет работать">новый токен</button></form></td>\
+         <td class="num"><form class="inline" method="post" action="action/user-remove" \
+         hx-post="action/user-remove" hx-target="#pane" hx-swap="innerHTML" \
+         hx-confirm="Удалить учётку {name}? Выданные ссылки перестанут работать.">\
+         <input type="hidden" name="nonce" value="{{nonce}}">\
+         <input type="hidden" name="user" value="{id}">\
+         <button type="submit" class="btn ghost danger" title="Удалить учётку">×</button></form></td></tr>\
+         <tr class="params-row"><td colspan="7">\
+         <button type="button" class="btn ghost" hx-get="frag/user-params?user={id}" \
+         hx-target="#up-{id}" hx-swap="innerHTML">параметры подключения</button>\
+         <div class="uparams" id="up-{id}"></div></td></tr>"##,
+        rename = user_rename_form(user),
+        addr = escape(&user.awg_address.to_string()),
+        uuid = escape(&short_uuid(&user.reality_uuid)),
+    )
+}
+
+/// Инлайн-переименование в строке (identity не трогаются).
+fn user_rename_form(user: &crate::state::User) -> String {
+    format!(
+        r##"<form class="inline rename" method="post" action="action/user-rename" \
+         hx-post="action/user-rename" hx-target="#pane" hx-swap="innerHTML">\
+         <input type="hidden" name="nonce" value="{{nonce}}">\
+         <input type="hidden" name="user" value="{id}">\
+         <input type="text" name="name" value="{name}" maxlength="64" required \
+         autocomplete="off" spellcheck="false" aria-label="новое имя">\
+         <button type="submit" class="btn ghost">имя</button></form>"##,
+        id = user.id,
+        name = escape(&user.name),
+    )
+}
+
+/// UUID без хвоста: в таблице достаточно начала, полный — в параметрах.
+fn short_uuid(uuid: &str) -> String {
+    let head: String = uuid.chars().take(8).collect();
+    if uuid.chars().count() > 8 {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Блок параметров подключения под строкой таблицы. `link` — vless-ссылка,
+/// `awg` — параметры AWG-входа (None — вход не настроен или ключи не сошлись),
+/// `sub` — (публичный URL, текст подписки): текст показывается тот же, что
+/// отдаёт `GET /sub/<token>`, чтобы сверка не требовала выхода наружу.
+pub fn user_params(
+    user: &crate::state::User,
+    link: Option<&str>,
+    awg: Option<&str>,
+    sub: Option<(&str, &str)>,
+    note: Option<&str>,
+) -> String {
+    let mut out = format!(
+        r##"<div class="card-title small"><h3>Параметры подключения · {}</h3></div>"##,
+        escape(&user.name)
+    );
+    if let Some(note) = note {
+        out.push_str(&format!(
+            r##"<p class="notice warn">⚠ {}</p>"##,
+            escape(note)
+        ));
+    }
+    if let Some(link) = link {
+        out.push_str(
+            r##"<p class="muted small">VLESS + Reality (вставить в клиент как ссылку):</p>"##,
+        );
+        out.push_str(&textarea(link, 3, "ссылка vless"));
+    }
+    if let Some(awg) = awg {
+        out.push_str(r##"<p class="muted small">AmneziaWG 3.1 (ключи генерирует клиент):</p>"##);
+        out.push_str(&textarea(awg, 9, "параметры AWG"));
+    }
+    match sub {
+        Some((url, text)) => {
+            out.push_str(
+                r##"<p class="muted small">Ссылка-подписка (отдаёт то же, отзывается \
+                 «новым токеном»):</p>"##,
+            );
+            out.push_str(&textarea(url, 2, "URL подписки"));
+            out.push_str(&textarea(text, 12, "текст подписки"));
+        }
+        None => out.push_str(
+            r##"<p class="muted small">Подписка не выпускалась: нажми «подписка», чтобы \
+             создать токен и URL.</p>"##,
+        ),
+    }
+    out
+}
+
+/// Readonly-поле для копирования: выделяется кликом, JS не нужен.
+fn textarea(value: &str, rows: u32, label: &str) -> String {
+    format!(
+        r##"<textarea class="copy" rows="{rows}" readonly spellcheck="false" \
+         aria-label="{label}">{}</textarea>"##,
+        escape(value),
+    )
 }
 
 /// Форма смены выхода пина в строке: select с выходами, отправка на `change`
