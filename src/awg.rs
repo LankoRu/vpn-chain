@@ -53,9 +53,18 @@ pub const DEFAULT_TUNNEL_ALLOWED_IPS: &str = "0.0.0.0/0";
 pub const DEFAULT_TUNNEL_KEEPALIVE_SECS: u16 = 25;
 
 /// Ключ x25519 из base64 (32 байта).
+///
+/// Допускается base64 без выравнивания: `xray x25519` выдаёт приватный ключ
+/// Reality входа ровно в таком виде (43 символа без `=`), а `x25519_public`
+/// выводит из него `pbk` для ссылки подписки (M5).
 fn decode_key(value: &str) -> Result<[u8; 32], AwgConfigError> {
+    let trimmed = value.trim();
+    let padded = match trimmed.len() {
+        43 if !trimmed.contains('=') => format!("{trimmed}="),
+        _ => trimmed.to_string(),
+    };
     let bytes = BASE64
-        .decode(value.trim())
+        .decode(padded)
         .map_err(|_| AwgConfigError::InvalidKey)?;
     let array: [u8; 32] = bytes.try_into().map_err(|_| AwgConfigError::InvalidKey)?;
     Ok(array)
@@ -446,6 +455,22 @@ mod tests {
             x25519_public(&BASE64.encode([7u8; 31])).unwrap_err(),
             AwgConfigError::InvalidKey
         );
+    }
+
+    #[test]
+    fn x25519_public_accepts_unpadded_base64() {
+        // Реальный случай RU-входа: `xray x25519` печатает приватный ключ
+        // Reality без выравнивания (43 символа).
+        let (unpadded, _) = generate_awg_keypair().unwrap();
+        let stripped = unpadded.trim_end_matches('=').to_string();
+        assert_eq!(stripped.len(), 43);
+        assert_eq!(
+            x25519_public(&stripped).unwrap(),
+            x25519_public(&unpadded).unwrap()
+        );
+        // мусор остаётся мусором
+        assert!(x25519_public("AAAA").is_err());
+        assert!(x25519_public(&"A".repeat(42)).is_err());
     }
 
     #[test]
