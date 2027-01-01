@@ -263,10 +263,60 @@ const PAGE_JS: &str = r##"(function () {
     });
   });
 
-  /* после любой пересборки: счётчики, фильтр, тост из сводки */
+  /* Модалка учётки: открывается, когда в #sheet-body что-то приехало, и
+     закрывается, когда тело опустело (например после удаления учётки). */
+  var sheet = $("#sheet"), sheetBody = $("#sheet-body");
+  function syncSheet() {
+    if (!sheet || !sheetBody) return;
+    var has = sheetBody.children.length > 0;
+    if (has && !sheet.open) sheet.showModal();
+    else if (!has && sheet.open) sheet.close();
+  }
+  if (sheet) {
+    // клик по затемнению вне карточки закрывает диалог
+    sheet.addEventListener("click", function (ev) {
+      if (ev.target === sheet) sheet.close();
+    });
+  }
+  doc.body.addEventListener("click", function (ev) {
+    var el = ev.target;
+    var btn = el && el.closest ? el.closest("[data-close-modal]") : null;
+    if (!btn) return;
+    var box = btn.closest("dialog");
+    if (box) box.close();
+  });
+
+  /* Автообновление не должно швырять прокрутку: до замены запоминаем позицию
+     страницы и прокрутку контейнеров таблиц, после — возвращаем. Переключение
+     вкладки (замена #pane) прокрутку не сохраняет: там другой контент. */
+  var savedScroll = null;
+  doc.body.addEventListener("htmx:beforeSwap", function (ev) {
+    var target = ev.detail && ev.detail.target;
+    if (target && target.id === "pane") {
+      savedScroll = null;
+      return;
+    }
+    savedScroll = {
+      y: window.pageYOffset || window.scrollY || 0,
+      boxes: $all(".scroll").map(function (el) { return el.scrollTop; })
+    };
+  });
+  function restoreScroll() {
+    if (!savedScroll) return;
+    $all(".scroll").forEach(function (el, i) {
+      var want = savedScroll.boxes[i];
+      if (typeof want === "number" && el.scrollTop !== want) el.scrollTop = want;
+    });
+    var here = window.pageYOffset || window.scrollY || 0;
+    if (Math.abs(here - savedScroll.y) > 2) window.scrollTo(0, savedScroll.y);
+  }
+
+  /* после любой пересборки: счётчики, фильтр, модалка, тост из сводки */
   doc.body.addEventListener("htmx:afterSwap", function () {
     syncCounts();
     applyFilter();
+    restoreScroll();
+    syncSheet();
     var note = $("#rail [data-toast]");
     if (note) {
       say(note.getAttribute("data-toast"));
@@ -336,6 +386,9 @@ pub fn page(nonce: &str, ttl_secs: u64) -> String {
   </div>
   <div id="pane" class="card"></div>
 </main>
+<dialog class="dlg sheet" id="sheet" aria-labelledby="sheet-title">
+  <div class="sheet-body" id="sheet-body"></div>
+</dialog>
 <dialog class="dlg" id="confirm" aria-labelledby="dlg-title">
   <h2 class="dlg-title" id="dlg-title">Подтверждение</h2>
   <p class="dlg-body" id="dlg-body"></p>
@@ -722,7 +775,7 @@ fn channel_row_html(snapshot: &PanelStatus, channel: &ChannelRow) -> String {
 }
 
 /// Фрагмент «Подключения»: бегущий список из access-лога.
-pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
+pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64, probes: u64) -> String {
     let mut out = String::new();
     out.push_str("<div class=\"card-title\"><h2>Подключения</h2>");
     out.push_str(&format!(
@@ -738,6 +791,12 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
     out.push_str("</div>");
     if !snapshot.access.enabled {
         out.push_str("<p class=\"warn\">⚠ access-лог выключен в состоянии — список пуст.</p>");
+    }
+    if probes > 0 {
+        out.push_str(&format!(
+            "<p class=\"muted small\">проб выходов контроллера: {probes} — в списке они \
+             скрыты, их статус во вкладке «Выходы»</p>"
+        ));
     }
     if skipped > 0 {
         out.push_str(&format!(
@@ -777,7 +836,7 @@ pub fn conns(snapshot: &PanelStatus, rows: &[ConnRow], skipped: u64) -> String {
             proto = row.proto(),
             dst = escape(&row.target_display()),
             direction = direction_label(snapshot, row),
-            user = short_identity(row.email.as_deref()),
+            user = identity_label(&snapshot.users, row.email.as_deref()),
             count = row.count,
         ));
     }
@@ -961,9 +1020,9 @@ pub struct UsersPanel {
     pub awg_ready: bool,
 }
 
-/// Вкладка «Пользователи»: список учёток, добавление, отзыв и выдача
-/// параметров подключения. Фрагмент статичный (без самоопроса): действия
-/// возвращают свежую таблицу, а опрос перезаписал бы открытый блок параметров.
+/// Вкладка «Пользователи»: таблица только для чтения + модалка учётки.
+/// Строка таблицы намеренно не является формой: поля ввода и опасные кнопки в
+/// ней заставляли гадать, что делает «подписка» и «параметры».
 pub fn users_view(users: &[crate::state::User], panel: UsersPanel) -> String {
     let mut out = String::new();
     out.push_str(r##"<div class="card-title"><h2>Пользователи</h2>"##);
@@ -972,6 +1031,21 @@ pub fn users_view(users: &[crate::state::User], panel: UsersPanel) -> String {
         users.len()
     ));
     out.push_str("</div>");
+    out.push_str(&users_block(users, &panel));
+    out.push_str(
+        r##"<p class="muted small">Готовый конфиг AmneziaWG с ключом, сгенерированным на сервере, 
+выдаёт только CLI (<code>vpn-chain awg client</code>) — это ротация identity. 
+Кнопка «Настроить» открывает диалог учётки: там параметры, доступ, имя, подписка 
+и удаление.</p>"##,
+    );
+    pane_static(&out)
+}
+
+/// Обновляемая часть вкладки: уведомления, добавление и таблица. Ответы на
+/// действия из модалки приносят её заново через `hx-swap-oob`, чтобы таблица за
+/// диалогом не оставалась устаревшей.
+fn users_block(users: &[crate::state::User], panel: &UsersPanel) -> String {
+    let mut out = String::from("<div class=\"users-block\" id=\"users-block\">");
     if let Some(note) = &panel.notice {
         let class = if note.ok { "notice ok" } else { "notice warn" };
         let mark = if note.ok { "✓" } else { "⚠" };
@@ -986,48 +1060,298 @@ pub fn users_view(users: &[crate::state::User], panel: UsersPanel) -> String {
 с пользователями без них невалидно, добавление недоступно.</p>"##,
         );
     }
-    out.push_str(&users_pending(&panel));
-    // Форма добавления: identity генерируются на сервере, приватный ключ
-    // клиента в состояние не попадает.
+    out.push_str(&users_pending(panel));
     let disabled = if panel.awg_ready { "" } else { " disabled" };
     out.push_str(&format!(
-        r##"<form class="pin-form" method="post" action="action/user-add" 
-hx-post="action/user-add" hx-target="#pane" hx-swap="innerHTML">
-<input type="hidden" name="nonce" value="{{nonce}}">
-<input type="text" name="name" placeholder="имя учётки (устройство)" required 
-maxlength="64" autocomplete="off" spellcheck="false" aria-label="имя пользователя">
-<input type="text" name="public_key" placeholder="опционально: публичный ключ клиента" 
-maxlength="64" autocomplete="off" spellcheck="false" aria-label="публичный ключ AWG">
-<button type="submit" class="btn primary"{disabled}>Добавить</button></form>"##,
+        r##"<div class="addrow">
+<button type="button" class="btn primary" hx-get="frag/user-new" hx-target="#sheet-body" 
+hx-swap="innerHTML"{disabled}>Добавить учётку</button>
+<span class="muted small">Reality UUID и пару AWG-ключей генерирует сервер; приватный ключ 
+клиента в состояние не попадает</span></div>"##,
     ));
     if users.is_empty() {
         out.push_str(
             r##"<div class="empty"><h3>Учётных записей нет</h3>
-<p>Ни одно устройство не заведено на этот вход. Добавь первую учётку формой выше —
-identity (Reality UUID и пара AWG-ключей) сгенерируются на сервере, приватный ключ
-клиента в состояние не попадает.</p>
+<p>Ни одно устройство не заведено на этот вход. Нажми «Добавить учётку» — identity
+(Reality UUID и пара AWG-ключей) сгенерируются на сервере, приватный ключ клиента
+в состояние не попадает.</p>
 <code>vpn-chain user add &lt;имя&gt;</code></div>"##,
         );
-        return pane_static(&out);
+        out.push_str("</div>");
+        return out;
     }
     out.push_str(
         r##"<div class="scroll"><table class="users"><thead><tr><th class="num">id</th>
-<th>имя</th><th>статус</th><th>адрес AWG</th><th>Reality</th><th>подписка</th>
-<th>действие</th></tr></thead><tbody>"##,
+<th>имя</th><th>доступ</th><th>адрес AWG</th><th>Reality</th><th>подписка</th>
+<th class="num">учётка</th></tr></thead><tbody>"##,
     );
     for user in users {
         out.push_str(&users_row(user));
     }
-    out.push_str("</tbody></table></div>");
-    // блок параметров — под таблицей, во всю ширину: ссылка vless и конфиг AWG
-    // длинные, в колонке таблицы их не прочитать
-    out.push_str(r##"<div class="passcard" id="user-params"></div>"##);
+    out.push_str("</tbody></table></div></div>");
+    out
+}
+
+/// Тот же блок для out-of-band замены: приходит в ответе на действие из модалки.
+pub fn users_block_oob(users: &[crate::state::User], panel: &UsersPanel) -> String {
+    let inner = users_block_body(users, panel);
+    format!("<div class=\"users-block\" id=\"users-block\" hx-swap-oob=\"true\">{inner}</div>")
+}
+
+/// Содержимое блока без обёртки (для обычного и OOB ответа).
+fn users_block_body(users: &[crate::state::User], panel: &UsersPanel) -> String {
+    let full = users_block(users, panel);
+    // обёртка та же — вырезаем только её внешние теги
+    let open = full.find('>').unwrap() + 1;
+    full[open..full.len() - "</div>".len()].to_string()
+}
+
+/// Строка таблицы: только показатели учётки и кнопка диалога.
+fn users_row(user: &crate::state::User) -> String {
+    let id = user.id;
+    let name = escape(&user.name);
+    let badge = if user.enabled {
+        r##"<span class="badge ok">включена</span>"##
+    } else {
+        r##"<span class="badge dead">отключена</span>"##
+    };
+    let sub = match &user.sub_token {
+        Some(_) => r##"<span class="badge ok">выдана</span>"##,
+        None => r##"<span class="badge unknown">нет</span>"##,
+    };
+    format!(
+        r##"<tr><td class="num">{id}</td>
+<td><span class="user-name">{name}</span></td>
+<td>{badge}</td>
+<td><code>{addr}</code></td>
+<td><code>user-{id}-reality</code><div class="tag"><code>{uuid}</code></div></td>
+<td>{sub}</td>
+<td class="actions"><button type="button" class="btn ghost" 
+hx-get="frag/user-edit?user={id}" hx-target="#sheet-body" 
+hx-swap="innerHTML">Настроить</button></td></tr>"##,
+        addr = escape(&user.awg_address.to_string()),
+        uuid = escape(&short_uuid(&user.reality_uuid)),
+    )
+}
+
+/// Что показать в модалке учётки: параметры, доступ, имя, подписка, удаление.
+#[derive(Debug, Clone, Copy)]
+pub struct UserSheet<'a> {
+    /// Учётка из состояния.
+    pub user: &'a crate::state::User,
+    /// Ссылка `vless://…` (None — вход настроен так, что ссылку не собрать).
+    pub link: Option<&'a str>,
+    /// Параметры AmneziaWG-входа (None — ключи входа не сходятся).
+    pub awg: Option<&'a str>,
+    /// Публичный URL подписки (None — токен не выпускался).
+    pub sub_url: Option<&'a str>,
+    /// Текст подписки (только сразу после выпуска/ротации токена).
+    pub sub_text: Option<&'a str>,
+    /// Итог последнего действия в этом диалоге.
+    pub note: Option<&'a str>,
+    /// false — действие отклонено (текст в note — причина).
+    pub note_ok: bool,
+}
+
+/// Диалог учётки (тело модалки). Каждое действие нацелено на `#sheet-body` и
+/// несёт `from=modal`, поэтому ответом приходит этот же диалог со свежими
+/// значениями плюс обновлённая таблица.
+pub fn user_modal(sheet: &UserSheet) -> String {
+    let user = sheet.user;
+    let id = user.id;
+    let name = escape(&user.name);
+    let mut out = String::from("<div class=\"sheet-head\"><div><h3 id=\"sheet-title\">");
+    out.push_str(&name);
+    out.push_str("</h3><span class=\"tag\">id ");
+    out.push_str(&id.to_string());
+    out.push_str(" · адрес ");
+    out.push_str(&escape(&user.awg_address.to_string()));
+    out.push_str("</span></div>");
+    let badge = if user.enabled {
+        r##"<span class="badge ok">доступ включён</span>"##
+    } else {
+        r##"<span class="badge dead">доступ отключён</span>"##
+    };
+    out.push_str(badge);
     out.push_str(
-        r##"<p class="muted small">Готовый конфиг AmneziaWG с ключом, сгенерированным на сервере, 
-выдаёт только CLI (<code>vpn-chain awg client</code>) — это ротация identity. 
-Правки выше меняют <code>state.json</code>; к живому входу они применяются кнопкой «Применить к входу».</p>"##,
+        r##"<button type="button" class="btn ghost" data-close-modal>Закрыть</button></div>"##,
     );
-    pane_static(&out)
+    if let Some(note) = sheet.note {
+        let class = if sheet.note_ok {
+            "notice ok"
+        } else {
+            "notice warn"
+        };
+        let mark = if sheet.note_ok { "✓" } else { "⚠" };
+        out.push_str(&format!(
+            r##"<p class="{class}">{mark} {}</p>"##,
+            escape(note)
+        ));
+    }
+
+    // параметры подключения — копируемыми блоками
+    out.push_str("<section class=\"sheet-sec\"><h4>Параметры подключения</h4>");
+    match sheet.link {
+        Some(link) => {
+            out.push_str(
+                r##"<span class="plabel">Ссылка VLESS + Reality — вставить в клиент как ссылку</span>"##,
+            );
+            out.push_str(&textarea(link, 3, "ссылка vless", &format!("u-{id}-vless")));
+        }
+        None => out.push_str(
+            r##"<p class="muted small">Ссылку не собрать: проверь ключи Reality-входа в состоянии.</p>"##,
+        ),
+    }
+    match sheet.awg {
+        Some(awg) => {
+            out.push_str(
+                r##"<span class="plabel">Конфиг AmneziaWG 3.1 — ключи генерирует клиент</span>"##,
+            );
+            out.push_str(&textarea(awg, 9, "параметры AWG", &format!("u-{id}-awg")));
+        }
+        None => out.push_str(
+            r##"<p class="muted small">Параметры AWG-входа не собраны: entrance.awg не задан или 
+ключи не сходятся.</p>"##,
+        ),
+    }
+    out.push_str(&format!(
+        r##"<span class="plabel">Reality UUID клиента</span><div class="copywrap">
+<code id="u-{id}-uuid" class="mono-block">{uuid}</code>
+<button type="button" class="btn ghost" data-copy="#u-{id}-uuid">Скопировать</button></div>"##,
+        uuid = escape(&user.reality_uuid)
+    ));
+    out.push_str("</section>");
+
+    // доступ
+    let (toggle, toggle_label, hint) = if user.enabled {
+        (
+            "action/user-disable",
+            "Отключить доступ",
+            "учётка уйдёт из живого конфига; Reality UUID и AWG-ключ сохранятся — 
+включение вернёт те же identity",
+        )
+    } else {
+        (
+            "action/user-enable",
+            "Включить доступ",
+            "учётка вернётся в живой конфиг с теми же ключами",
+        )
+    };
+    out.push_str(&format!(
+        r##"<section class="sheet-sec"><h4>Доступ</h4>
+<form class="inline" method="post" action="{toggle}" hx-post="{toggle}" 
+hx-target="#sheet-body" hx-swap="innerHTML">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<input type="hidden" name="user" value="{id}">
+<input type="hidden" name="from" value="modal">
+<button type="submit" class="btn">{toggle_label}</button></form>
+<span class="muted small">{hint}. Пока не нажато «Применить к входу», живой вход работает 
+как раньше.</span></section>"##,
+    ));
+
+    // имя
+    out.push_str(&format!(
+        r##"<section class="sheet-sec"><h4>Имя учётки</h4>
+<form class="pin-form" method="post" action="action/user-rename" hx-post="action/user-rename" 
+hx-target="#sheet-body" hx-swap="innerHTML">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<input type="hidden" name="user" value="{id}">
+<input type="hidden" name="from" value="modal">
+<input type="text" name="name" value="{name}" maxlength="64" required autocomplete="off" 
+spellcheck="false" aria-label="имя учётки">
+<button type="submit" class="btn">Сохранить имя</button></form>
+<span class="muted small">Переименование identity не меняет.</span></section>"##,
+    ));
+
+    // подписка
+    out.push_str("<section class=\"sheet-sec\"><h4>Ссылка-подписка</h4>");
+    match sheet.sub_url {
+        Some(url) => {
+            out.push_str(
+                r##"<span class="plabel">URL подписки — клиент забирает по нему конфиг; отзыв — «Обновить токен»</span>"##,
+            );
+            out.push_str(&textarea(url, 1, "URL подписки", &format!("u-{id}-sub")));
+            if let Some(text) = sheet.sub_text {
+                out.push_str(
+                    r##"<span class="plabel">Текст подписки — то же самое отдаёт GET /sub/&lt;токен&gt;</span>"##,
+                );
+                out.push_str(&textarea(
+                    text,
+                    10,
+                    "текст подписки",
+                    &format!("u-{id}-subtext"),
+                ));
+            }
+            out.push_str(&format!(
+                r##"<form class="inline" method="post" action="action/user-token-reset" 
+hx-post="action/user-token-reset" hx-target="#sheet-body" hx-swap="innerHTML" 
+hx-confirm="Обновить токен? Старый URL подписки перестанет работать.">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<input type="hidden" name="user" value="{id}">
+<input type="hidden" name="from" value="modal">
+<button type="submit" class="btn danger">Обновить токен</button></form>
+<span class="muted small">Старый URL перестанет отдавать конфиг сразу, новый ключ не 
+меняется.</span>"##,
+            ));
+        }
+        None => out.push_str(&format!(
+            r##"<p class="muted small">Подписка ещё не выпускалась: токен — это секретная часть URL, 
+отзывается «Обновить токен».</p>
+<form class="inline" method="post" action="action/user-sub" hx-post="action/user-sub" 
+hx-target="#sheet-body" hx-swap="innerHTML">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<input type="hidden" name="user" value="{id}">
+<input type="hidden" name="from" value="modal">
+<button type="submit" class="btn primary">Выдать ссылку-подписку</button></form>"##,
+        )),
+    }
+    out.push_str("</section>");
+
+    // удаление
+    out.push_str(&format!(
+        r##"<section class="sheet-sec danger"><h4>Удаление</h4>
+<form class="inline" method="post" action="action/user-remove" hx-post="action/user-remove" 
+hx-target="#sheet-body" hx-swap="innerHTML" 
+hx-confirm="Удалить учётку {name}? Ссылка-подписка и AWG-пир будут отозваны.">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<input type="hidden" name="user" value="{id}">
+<input type="hidden" name="from" value="modal">
+<button type="submit" class="btn danger">Удалить учётку</button></form>
+<span class="muted small">Identity не восстановить: для нового устройства придётся 
+заводить учётку заново.</span></section>"##,
+    ));
+    out
+}
+
+/// Тело модалки «новая учётка».
+pub fn user_new_sheet(awg_ready: bool) -> String {
+    let disabled = if awg_ready { "" } else { " disabled" };
+    let mut out = String::from(
+        r##"<div class="sheet-head"><div><h3 id="sheet-title">Новая учётка</h3>
+<span class="tag">identity сгенерирует сервер</span></div>
+<button type="button" class="btn ghost" data-close-modal>Закрыть</button></div>"##,
+    );
+    if !awg_ready {
+        out.push_str(
+            r##"<p class="notice warn">⚠ Параметры AWG-входа (entrance.awg) не заданы: без них 
+состояние с пользователями невалидно.</p>"##,
+        );
+    }
+    out.push_str(&format!(
+        r##"<form class="pin-form" method="post" action="action/user-add" 
+hx-post="action/user-add" hx-target="#sheet-body" hx-swap="innerHTML">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<input type="hidden" name="from" value="modal">
+<input type="text" name="name" placeholder="имя учётки (устройство)" required maxlength="64" 
+autocomplete="off" spellcheck="false" aria-label="имя пользователя">
+<input type="text" name="public_key" placeholder="опционально: публичный ключ клиента AmneziaWG" 
+maxlength="64" autocomplete="off" spellcheck="false" aria-label="публичный ключ AWG">
+<button type="submit" class="btn primary"{disabled}>Создать учётку</button></form>
+<p class="muted small">Публичный ключ можно не указывать — тогда пара ключей генерируется на 
+сервере, а готовый конфиг выдаёт CLI <code>vpn-chain awg client &lt;имя&gt;</code>. 
+Учётка появится в списке и в сводке; к живому входу — кнопка «Применить к входу».</p>"##,
+    ));
+    out
 }
 
 /// Баннер неприменённых изменений + кнопка применения (или объяснение, почему
@@ -1073,77 +1397,6 @@ fn pending_words(count: usize) -> String {
     format!("{count} {word}")
 }
 
-/// Строка таблицы пользователя + строка с блоком параметров под ней.
-fn users_row(user: &crate::state::User) -> String {
-    let id = user.id;
-    let name = escape(&user.name);
-    let badge = if user.enabled {
-        r##"<span class="badge ok">включена</span>"##
-    } else {
-        r##"<span class="badge dead">отключена</span>"##
-    };
-    let (toggle, toggle_label) = if user.enabled {
-        ("action/user-disable", "Отключить")
-    } else {
-        ("action/user-enable", "Включить")
-    };
-    let sub = match &user.sub_token {
-        Some(_) => r##"<span class="badge ok">выдана</span>"##,
-        None => r##"<span class="badge unknown">нет</span>"##,
-    };
-    format!(
-        r##"<tr><td class="num">{id}</td>
-<td><span class="user-name">{name}</span>{rename}</td>
-<td>{badge}
-<form class="inline" method="post" action="{toggle}" hx-post="{toggle}" 
-hx-target="#pane" hx-swap="innerHTML">
-<input type="hidden" name="nonce" value="{{nonce}}">
-<input type="hidden" name="user" value="{id}">
-<button type="submit" class="btn ghost">{toggle_label}</button></form></td>
-<td><code>{addr}</code></td>
-<td><code>user-{id}-reality</code><div class="tag"><code>{uuid}</code></div></td>
-<td>{sub}
-<form class="inline" method="post" action="action/user-sub" hx-post="action/user-sub" 
-hx-target="#user-params" hx-swap="innerHTML show:#user-params:top">
-<input type="hidden" name="nonce" value="{{nonce}}">
-<input type="hidden" name="user" value="{id}">
-<button type="submit" class="btn ghost">подписка</button></form>
-<form class="inline" method="post" action="action/user-token-reset" 
-hx-post="action/user-token-reset" hx-target="#user-params" 
-hx-swap="innerHTML show:#user-params:top">
-<input type="hidden" name="nonce" value="{{nonce}}">
-<input type="hidden" name="user" value="{id}">
-<button type="submit" class="btn ghost" title="старый URL перестанет работать">новый токен</button></form></td>
-<td class="actions">
-<button type="button" class="btn ghost" hx-get="frag/user-params?user={id}" 
-hx-target="#user-params" hx-swap="innerHTML show:#user-params:top">параметры</button>
-<form class="inline" method="post" action="action/user-remove" 
-hx-post="action/user-remove" hx-target="#pane" hx-swap="innerHTML" 
-hx-confirm="Удалить учётку {name}? Выданные ссылки перестанут работать.">
-<input type="hidden" name="nonce" value="{{nonce}}">
-<input type="hidden" name="user" value="{id}">
-<button type="submit" class="btn ghost danger" title="Удалить учётку {name}">×</button></form></td></tr>"##,
-        rename = user_rename_form(user),
-        addr = escape(&user.awg_address.to_string()),
-        uuid = escape(&short_uuid(&user.reality_uuid)),
-    )
-}
-
-/// Инлайн-переименование в строке (identity не трогаются).
-fn user_rename_form(user: &crate::state::User) -> String {
-    format!(
-        r##"<form class="inline rename" method="post" action="action/user-rename" 
-hx-post="action/user-rename" hx-target="#pane" hx-swap="innerHTML">
-<input type="hidden" name="nonce" value="{{nonce}}">
-<input type="hidden" name="user" value="{id}">
-<input type="text" name="name" placeholder="новое имя" maxlength="64" required 
-autocomplete="off" spellcheck="false" aria-label="новое имя для {name}">
-<button type="submit" class="btn ghost">имя</button></form>"##,
-        id = user.id,
-        name = escape(&user.name),
-    )
-}
-
 /// UUID без хвоста: в таблице достаточно начала, полный — в параметрах.
 fn short_uuid(uuid: &str) -> String {
     let head: String = uuid.chars().take(8).collect();
@@ -1152,69 +1405,6 @@ fn short_uuid(uuid: &str) -> String {
     } else {
         head
     }
-}
-
-/// Блок параметров подключения под строкой таблицы. `link` — vless-ссылка,
-/// `awg` — параметры AWG-входа (None — вход не настроен или ключи не сошлись),
-/// `sub_url` — публичный URL подписки (None — токен не выпускался), `sub_text` —
-/// текст подписки: он совпадает с ответом `GET /sub/<token>` и показывается
-/// сразу после выпуска/ротации токена.
-pub fn user_params(
-    user: &crate::state::User,
-    link: Option<&str>,
-    awg: Option<&str>,
-    sub_url: Option<&str>,
-    sub_text: Option<&str>,
-    note: Option<&str>,
-) -> String {
-    let mut out = format!(
-        r##"<div class="card-title small"><h3>Параметры подключения · {}</h3></div>"##,
-        escape(&user.name)
-    );
-    let uid = user.id;
-    if let Some(note) = note {
-        out.push_str(&format!(
-            r##"<p class="notice warn">⚠ {}</p>"##,
-            escape(note)
-        ));
-    }
-    if let Some(link) = link {
-        out.push_str(
-            r##"<span class="plabel">VLESS + Reality — вставить в клиент как ссылку</span>"##,
-        );
-        out.push_str(&textarea(
-            link,
-            3,
-            "ссылка vless",
-            &format!("u-{uid}-vless"),
-        ));
-    }
-    if let Some(awg) = awg {
-        out.push_str(r##"<span class="plabel">AmneziaWG 3.1 — ключи генерирует клиент</span>"##);
-        out.push_str(&textarea(awg, 9, "параметры AWG", &format!("u-{uid}-awg")));
-    }
-    match sub_url {
-        Some(url) => {
-            out.push_str(
-                r##"<span class="plabel">Ссылка-подписка — отдаёт то же самое, отзывается
-                 «новым токеном»</span>"##,
-            );
-            out.push_str(&textarea(url, 1, "URL подписки", &format!("u-{uid}-sub")));
-            if let Some(text) = sub_text {
-                out.push_str(&textarea(
-                    text,
-                    12,
-                    "текст подписки",
-                    &format!("u-{uid}-subtext"),
-                ));
-            }
-        }
-        None => out.push_str(
-            r##"<p class="muted small">Подписка не выпускалась: нажми «подписка», чтобы
-             создать токен и URL.</p>"##,
-        ),
-    }
-    out
 }
 
 /// Readonly-поле для копирования: выделяется кликом, кнопка «Скопировать»
@@ -1284,7 +1474,7 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
         for user in &snapshot.online {
             out.push_str(&format!(
                 "<tr><td>{}</td><td><code>{}</code></td><td class=\"num\">{} / {}</td></tr>",
-                short_identity(Some(&user.label)),
+                identity_label(&snapshot.users, Some(&user.label)),
                 escape(
                     &user
                         .ips
@@ -1338,7 +1528,7 @@ pub fn online(snapshot: &PanelStatus, rows: &[ConnRow]) -> String {
             } else {
                 users
                     .iter()
-                    .map(|u| short_identity(Some(u)))
+                    .map(|u| identity_label(&snapshot.users, Some(u)))
                     .collect::<Vec<_>>()
                     .join(" ")
             };
@@ -1398,6 +1588,32 @@ pub fn force_label(force: ForceMode) -> &'static str {
 
 /// Пользователь показывается усечённо: полный UUID/email не светим (spec).
 /// Обе части экранируются — значение приходит из лога и может быть любым.
+/// Пользователь строки лога: если email — ярлык известной учётки
+/// (`user-<id>-…`), показываем её имя (его выбирает оператор, это не секрет);
+/// неизвестный email по-прежнему усечён (см. «Маскирование чувствительных
+/// значений»).
+fn identity_label(users: &[crate::panel::status::UserLabel], value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return "<span class=\"muted\">—</span>".to_string();
+    };
+    let stem = value.split('@').next().unwrap_or(value);
+    if let Some(rest) = stem.strip_prefix("user-") {
+        if let Some((head, _)) = rest.split_once('-') {
+            if let Ok(id) = head.parse::<u64>() {
+                if let Some(user) = users.iter().find(|label| label.id == id) {
+                    return format!(
+                        "<span class=\"who\"><b>{}</b><span class=\"tag\">id {}</span></span>",
+                        escape(&user.name),
+                        id
+                    );
+                }
+            }
+        }
+    }
+    short_identity(Some(stem))
+}
+
+/// Неизвестная личность: только первые 6 и последние 4 символа (spec).
 fn short_identity(value: Option<&str>) -> String {
     let Some(value) = value else {
         return "<span class=\"muted\">—</span>".to_string();
@@ -1474,7 +1690,7 @@ mod tests {
         // враждебные значения из лога не становятся разметкой
         let status = status_for("escape", Some("se-xhttp"), true);
         let rows = rows_from_fixture("escape");
-        let html = conns(&status, &rows, 0);
+        let html = conns(&status, &rows, 0, 0);
         assert!(
             !html.contains("<script>alert(1)</script>"),
             "инъекция в разметке"
@@ -1516,7 +1732,7 @@ mod tests {
         let status = status_for("conns", Some("se-xhttp"), true);
         let rows = rows_from_fixture("conns");
         assert!(!rows.is_empty());
-        let html = conns(&status, &rows, 3);
+        let html = conns(&status, &rows, 3, 0);
         // se-xhttp → выход se, путь xhttp
         assert!(html.contains("выход <b>se</b> · xhttp"), "{html}");
         // прямой выход и блокировка
@@ -1556,7 +1772,7 @@ mod tests {
         let mut status = status_for("unknown", Some("se-xhttp"), true);
         status.exits[0].channels.clear();
         let rows = rows_from_fixture("unknown");
-        let html = conns(&status, &rows, 0);
+        let html = conns(&status, &rows, 0, 0);
         // теги, которых нет среди путей, показываются как есть
         assert!(
             html.contains("se-awg") || html.contains("fr-reality"),
@@ -1602,7 +1818,7 @@ mod tests {
             email: None,
         };
         let rows = vec![row(1, base + 4_000), row(2, base - 60_000)];
-        let html = conns(&status, &rows, 0);
+        let html = conns(&status, &rows, 0, 0);
         assert!(
             html.contains("class=\"ok-row fresh\""),
             "свежая строка не подсвечена"
@@ -1703,7 +1919,7 @@ mod tests {
             ),
             "каналы не опрашиваются: {ch:.200}"
         );
-        let co = conns(&status, &rows, 0);
+        let co = conns(&status, &rows, 0, 0);
         assert!(
             co.starts_with(
                 "<div class=\"pane\" hx-get=\"frag/conns\" hx-trigger=\"every 1000ms\" hx-swap=\"outerHTML\""
@@ -1874,9 +2090,10 @@ mod tests {
         assert!(html.contains("Применить к входу"));
     }
 
-    /// Параметры учётки отдаются копируемыми блоками.
+    /// Диалог учётки: копируемые параметры, понятные названия действий,
+    /// подтверждение необратимого и `from=modal` на всех формах.
     #[test]
-    fn user_params_blocks_are_copyable() {
+    fn user_modal_shows_params_and_named_actions() {
         use crate::state::User;
         let user = User {
             id: 7,
@@ -1887,21 +2104,132 @@ mod tests {
             awg_address: "10.9.0.9".parse().unwrap(),
             sub_token: Some("t".repeat(32)),
         };
-        let html = user_params(
-            &user,
-            Some("vless://aaaa@example.com:443"),
-            Some("[Interface]"),
-            Some("https://example/sub/t"),
-            None,
-            None,
-        );
+        let html = user_modal(&UserSheet {
+            user: &user,
+            link: Some("vless://aaaa@example.com:443"),
+            awg: Some("[Interface]"),
+            sub_url: Some("https://example/sub/t"),
+            sub_text: None,
+            note: Some("токен выпущен впервые: abc123…"),
+            note_ok: true,
+        });
+        // копируемые блоки
         assert!(html.contains("data-copy=\"#u-7-vless\""), "{html}");
         assert!(html.contains("data-copy=\"#u-7-sub\""));
         assert!(html.contains("id=\"u-7-awg\""));
+        assert!(
+            html.contains("data-copy=\"#u-7-uuuid\"") || html.contains("data-copy=\"#u-7-uuid\"")
+        );
         assert!(html.contains("Скопировать"));
-        // приватных ключей тут нет
+        // действия названы так, чтобы было понятно, что произойдёт
+        for label in [
+            "Отключить доступ",
+            "Сохранить имя",
+            "Обновить токен",
+            "Удалить учётку",
+        ] {
+            assert!(html.contains(label), "нет названия «{label}»: {html}");
+        }
+        // всё остаётся внутри диалога и несёт from=modal
+        assert!(html.matches("#sheet-body").count() >= 4, "{html}");
+        assert_eq!(html.matches("value=\"modal\"").count(), 4, "{html}");
+        assert!(
+            html.contains("hx-confirm="),
+            "необратимое без подтверждения"
+        );
+        assert!(html.contains("value=\"{nonce}\""), "потерян носитель");
+        assert!(
+            html.contains("токен выпущен впервые"),
+            "итог действия не показан"
+        );
+        // приватных ключей нет
         assert!(!html.contains("PrivateKey"));
         assert!(!html.contains("secretkey"));
+    }
+
+    /// Диалог новой учётки: форма добавления с генерацией на сервере.
+    #[test]
+    fn user_new_sheet_offers_add_form() {
+        let html = user_new_sheet(true);
+        assert!(html.contains("Новая учётка"), "{html}");
+        assert!(html.contains("action=\"action/user-add\""));
+        assert!(html.contains("value=\"modal\""));
+        assert!(html.contains("value=\"{nonce}\""));
+        assert!(html.contains("data-close-modal"));
+        // без AWG-входа — предупреждение
+        assert!(user_new_sheet(false).contains("entrance.awg"));
+    }
+
+    /// Строка таблицы «Пользователи» — только показатели и вход в диалог.
+    #[test]
+    fn users_table_is_read_only() {
+        use crate::state::User;
+        let users = vec![User {
+            id: 1,
+            name: "ноут".to_string(),
+            enabled: true,
+            reality_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+            awg_public_key: "k=".to_string(),
+            awg_address: "10.9.0.2".parse().unwrap(),
+            sub_token: None,
+        }];
+        let html = users_view(
+            &users,
+            UsersPanel {
+                notice: None,
+                pending: Some(0),
+                apply_enabled: true,
+                awg_ready: true,
+            },
+        );
+        let body = &html[html.find("<tbody>").unwrap()..html.find("</tbody>").unwrap()];
+        assert!(body.contains("Настроить"), "нет входа в диалог: {body}");
+        assert!(
+            !body.contains("<input"),
+            "в строке таблицы появилось поле ввода: {body}"
+        );
+        assert!(
+            !body.contains("hx-post"),
+            "в строке таблицы осталась форма: {body}"
+        );
+        assert!(
+            html.contains("frag/user-new"),
+            "нет кнопки добавления: {html}"
+        );
+        // блок таблицы помечен для OOB-обновления из модалки
+        assert!(html.contains("id=\"users-block\""), "{html}");
+    }
+
+    /// Пробный трафик контроллера скрыт из ленты, но назван числом.
+    #[test]
+    fn conns_reports_hidden_probes() {
+        let status = status_for("probes", Some("se-xhttp"), true);
+        let rows = rows_from_fixture("probes");
+        let html = conns(&status, &rows, 0, 7);
+        assert!(html.contains("проб выходов контроллера: 7"), "{html}");
+        assert!(html.contains("вкладке «Выходы»"), "{html}");
+        // без проб подпись не нужна
+        assert!(!conns(&status, &rows, 0, 0).contains("проб выходов"));
+    }
+
+    /// Известная учётка подписывается именем, неизвестная — усечённым ярлыком.
+    #[test]
+    fn connections_label_known_accounts_by_name() {
+        use crate::panel::status::UserLabel;
+        let users = vec![UserLabel {
+            id: 2,
+            name: "телефон".to_string(),
+        }];
+        let known = identity_label(&users, Some("user-2-reality"));
+        assert!(known.contains("телефон"), "{known}");
+        assert!(known.contains("id 2"), "{known}");
+        let unknown = identity_label(&users, Some("deadbeefcafe1234567890"));
+        assert!(unknown.contains("…"), "не усечено: {unknown}");
+        assert!(!unknown.contains("deadbeefcafe1234567890"));
+        assert_eq!(
+            identity_label(&users, None),
+            "<span class=\"muted\">—</span>"
+        );
     }
 
     /// Вкладка «Пины»: форма закрепления, список с удалением, уведомления,

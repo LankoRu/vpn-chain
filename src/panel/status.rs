@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::awg_apply::{CommandRunner, SystemCommandRunner};
@@ -205,6 +205,17 @@ pub struct PanelStatus {
     /// Строгие пины из состояния (вкладка «Пины»: список и удаление).
     #[serde(default)]
     pub pins: Vec<crate::state::Pin>,
+    /// Учётки из состояния: id → имя. Имя выбирает оператор, оно не секретно —
+    /// по нему и подписываем пользователя в списке подключений.
+    #[serde(default)]
+    pub users: Vec<UserLabel>,
+}
+
+/// Имя учётки для подписи подключений (UUID по-прежнему не показываем целиком).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserLabel {
+    pub id: u64,
+    pub name: String,
 }
 
 impl PanelStatus {
@@ -231,6 +242,7 @@ impl PanelStatus {
             api_errors: Vec::new(),
             panel: Panel::default(),
             pins: Vec::new(),
+            users: Vec::new(),
         }
     }
 
@@ -439,6 +451,14 @@ pub fn collect(
         api_errors,
         panel,
         pins: state.pins.clone(),
+        users: state
+            .users
+            .iter()
+            .map(|user| UserLabel {
+                id: user.id,
+                name: user.name.clone(),
+            })
+            .collect(),
     }
 }
 

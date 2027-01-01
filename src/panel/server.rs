@@ -284,7 +284,12 @@ fn route_inner<A: XrayApi>(
             };
             let rendered = match path {
                 "/frag/channels" => html::channels(&snapshot.status, None),
-                "/frag/conns" => html::conns(&snapshot.status, &snapshot.rows, snapshot.skipped),
+                "/frag/conns" => html::conns(
+                    &snapshot.status,
+                    &snapshot.rows,
+                    snapshot.skipped,
+                    snapshot.probes,
+                ),
                 "/frag/pins" => html::pins(&snapshot.status),
                 _ => html::online(&snapshot.status, &snapshot.rows),
             };
@@ -343,8 +348,11 @@ fn route_inner<A: XrayApi>(
         ("GET", "/frag/users") | ("HEAD", "/frag/users") => {
             users_reply(state_path, shared, ctx, None)
         }
-        ("GET", "/frag/user-params") | ("HEAD", "/frag/user-params") => {
-            user_params_frag(query, state_path, ctx)
+        ("GET", "/frag/user-new") | ("HEAD", "/frag/user-new") => {
+            user_new_frag(state_path, shared, ctx)
+        }
+        ("GET", "/frag/user-edit") | ("HEAD", "/frag/user-edit") => {
+            user_edit_frag(query, state_path, shared, ctx)
         }
         ("POST", "/action/user-add") => user_add(body, shared, state_path, ctx),
         ("POST", "/action/user-rename") => user_rename(body, shared, state_path, ctx),
@@ -575,6 +583,35 @@ fn user_mutation(
         Ok(form) => form,
         Err(reply) => return reply,
     };
+    // действие из модалки учётки: ответом возвращается тот же диалог (с итогом)
+    // плюс обновлённая таблица, а не вся вкладка
+    let from_modal = form.field("from") == "modal";
+    let needle = if from_modal {
+        ["user", "name"]
+            .iter()
+            .find_map(|key| form.0.get(*key))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    let reject = |note: String, state: Option<&State>| -> Reply {
+        if let (true, Some(state)) = (from_modal, state) {
+            let user = needle
+                .as_deref()
+                .and_then(|needle| state.find_user(needle).ok());
+            return sheet_reply(state, user, shared, ctx, Some(note), false, false);
+        }
+        users_reply(
+            state_path,
+            shared,
+            ctx,
+            Some(html::Notice {
+                ok: false,
+                text: note,
+            }),
+        )
+    };
     if let Some(field) = field {
         if form
             .0
@@ -582,15 +619,9 @@ fn user_mutation(
             .map(|value| value.trim().is_empty())
             .unwrap_or(true)
         {
-            return users_reply(
-                state_path,
-                shared,
-                ctx,
-                Some(html::Notice {
-                    ok: false,
-                    text: format!("не заполнено поле «{field}»"),
-                }),
-            );
+            let note = format!("не заполнено поле «{field}»");
+            let state = crate::cli::load_state(state_path).ok();
+            return reject(note, state.as_ref());
         }
     }
     let state = match crate::cli::load_state(state_path) {
@@ -600,28 +631,10 @@ fn user_mutation(
     let mut candidate = state.clone();
     let text = match op(&mut candidate, &form) {
         Ok(text) => text,
-        Err(error) => {
-            return users_reply(
-                state_path,
-                shared,
-                ctx,
-                Some(html::Notice {
-                    ok: false,
-                    text: format!("состояние не изменено: {error}"),
-                }),
-            )
-        }
+        Err(error) => return reject(format!("состояние не изменено: {error}"), Some(&state)),
     };
     if let Err(error) = crate::cli::save_state(state_path, &candidate) {
-        return users_reply(
-            state_path,
-            shared,
-            ctx,
-            Some(html::Notice {
-                ok: false,
-                text: format!("состояние не записано: {error}"),
-            }),
-        );
+        return reject(format!("состояние не записано: {error}"), Some(&state));
     }
     // Токен подписки и имя в xray-конфиге не участвуют: «применить» после них
     // не требуется (email клиента строится по id).
@@ -629,6 +642,12 @@ fn user_mutation(
         shared.note_user_op();
     }
     shared.mark_dirty();
+    if from_modal {
+        let user = needle
+            .as_deref()
+            .and_then(|needle| candidate.find_user(needle).ok());
+        return sheet_reply(&candidate, user, shared, ctx, Some(text), true, false);
+    }
     users_reply(
         state_path,
         shared,
@@ -717,21 +736,19 @@ fn user_toggle(
             let user = state
                 .set_user_enabled(&needle, enabled)
                 .map_err(|error| error.to_string())?;
-            Ok(format!(
-                "{}: {} (id {}, {} в конфиг после применения)",
-                user.name,
-                user.id,
-                if enabled {
-                    "вернётся"
-                } else {
-                    "исчезнет"
-                },
-                if enabled {
-                    "клиент"
-                } else {
-                    "строка"
-                }
-            ))
+            Ok(if enabled {
+                format!(
+                    "«{}» включена (id {}): вернётся в живой конфиг после применения, \
+                     ключи те же",
+                    user.name, user.id
+                )
+            } else {
+                format!(
+                    "«{}» отключена (id {}): исчезнет из живого конфига после применения, \
+                     Reality UUID и AWG-ключ сохранятся",
+                    user.name, user.id
+                )
+            })
         },
     )
 }
@@ -785,25 +802,35 @@ fn user_token_reset(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersC
         Ok(user) => user,
         Err(_) => return Reply::text(404, "пользователь не найден"),
     };
-    user_params_reply(
+    user_action_reply(
         &state,
-        user,
+        Some(user),
+        shared,
         ctx,
-        Some(format!("токен выпущен заново: {}…", &token[..8])),
-        true,
+        form.field("from") == "modal",
+        ActionOutcome {
+            note: Some(format!("токен выпущен заново: {}…", &token[..8])),
+            ok: true,
+            sub_text: true,
+        },
     )
 }
 
-/// Блок параметров одного пользователя: vless-ссылка, параметры AWG-входа и
-/// URL подписки (для `GET /frag/user-params`, `POST /action/user-sub` и
-/// `POST /action/user-token-reset`).
-fn user_params_reply(
+/// Данные модалки учётки: ссылка Reality, параметры AWG-входа, URL и текст
+/// подписки. Текст подписки — только сразу после выпуска/ротации токена:
+/// именно его отдаёт `GET /sub/<token>`, и оператор видит совпадение без выхода
+/// наружу. Приватных ключей здесь нет.
+fn sheet_data(
     state: &State,
     user: &crate::state::User,
     ctx: &UsersCtx,
-    note: Option<String>,
     include_sub_text: bool,
-) -> Reply {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let link = crate::users::reality_link(state, user).ok();
     // Параметры AWG-входа — по возможности: битый ключ входа не лишает ссылки.
     let awg =
@@ -812,45 +839,113 @@ fn user_params_reply(
         Some(base) => format!("{}/{}", base.trim_end_matches('/'), token),
         None => format!("/sub/{token}"),
     });
-    // Текст подписки показываем только сразу после выпуска/ротации токена:
-    // именно его отдаёт GET /sub/<token>, и оператор видит совпадение.
-    // Текст подписки — только сразу после выпуска/ротации: именно его отдаёт
-    // GET /sub/<token>, и оператор видит совпадение без выхода наружу.
     let sub_text = if include_sub_text {
         crate::users::subscription_text(state, user).ok()
     } else {
         None
     };
-    Reply::html(
-        200,
-        html::user_params(
-            user,
-            link.as_deref(),
-            awg.as_deref(),
-            sub_url.as_deref(),
-            sub_text.as_deref(),
-            note.as_deref(),
-        ),
-    )
+    (link, awg, sub_url, sub_text)
 }
 
-/// `GET /frag/user-params?user=<имя|id>` — параметры существующей учётки без
-/// выпуска токена (чтение не мутирует состояние).
-fn user_params_frag(query: &str, state_path: &Path, ctx: &UsersCtx) -> Reply {
+/// Ответ модалкой: тело диалога учётки (пустое — диалог закрывается, например
+/// после удаления) плюс обновлённый блок таблицы через `hx-swap-oob`, чтобы
+/// таблица за диалогом не оставалась устаревшей.
+fn sheet_reply(
+    state: &State,
+    user: Option<&crate::state::User>,
+    shared: &Shared,
+    ctx: &UsersCtx,
+    note: Option<String>,
+    ok: bool,
+    sub_text: bool,
+) -> Reply {
+    let panel = html::UsersPanel {
+        notice: if user.is_some() {
+            None
+        } else {
+            note.clone().map(|text| html::Notice { ok, text })
+        },
+        pending: shared.pending_ops(ctx.apply.is_some()),
+        apply_enabled: ctx.apply.is_some(),
+        awg_ready: state.entrance.awg.is_some(),
+    };
+    let mut body = String::new();
+    if let Some(user) = user {
+        let (link, awg, sub_url, sub_text) = sheet_data(state, user, ctx, sub_text);
+        body.push_str(&html::user_modal(&html::UserSheet {
+            user,
+            link: link.as_deref(),
+            awg: awg.as_deref(),
+            sub_url: sub_url.as_deref(),
+            sub_text: sub_text.as_deref(),
+            note: note.as_deref(),
+            note_ok: ok,
+        }));
+    }
+    body.push_str(&html::users_block_oob(&state.users, &panel));
+    Reply::html(200, html::inject_nonce(&body, shared.nonce()))
+}
+
+/// Итог действия над учёткой — чем отвечать (модалка или вкладка).
+struct ActionOutcome {
+    /// Что показать оператору (успех или причину отказа).
+    note: Option<String>,
+    /// false — действие отклонено.
+    ok: bool,
+    /// показать текст подписки (сразу после выпуска/ротации токена)
+    sub_text: bool,
+}
+
+/// Ответ на действие над учёткой: модалка (если запрос пришёл из неё) или
+/// обычная вкладка.
+fn user_action_reply(
+    state: &State,
+    user: Option<&crate::state::User>,
+    shared: &Shared,
+    ctx: &UsersCtx,
+    from_modal: bool,
+    outcome: ActionOutcome,
+) -> Reply {
+    let ActionOutcome { note, ok, sub_text } = outcome;
+    if from_modal {
+        return sheet_reply(state, user, shared, ctx, note, ok, sub_text);
+    }
+    let apply_enabled = ctx.apply.is_some();
+    let body = html::users_view(
+        &state.users,
+        html::UsersPanel {
+            notice: note.map(|text| html::Notice { ok, text }),
+            pending: shared.pending_ops(apply_enabled),
+            apply_enabled,
+            awg_ready: state.entrance.awg.is_some(),
+        },
+    );
+    Reply::html(200, html::inject_nonce(&body, shared.nonce()))
+}
+
+/// `GET /frag/user-new` — тело модалки «новая учётка».
+fn user_new_frag(state_path: &Path, shared: &Shared, _ctx: &UsersCtx) -> Reply {
+    let awg_ready = match crate::cli::load_state(state_path) {
+        Ok(state) => state.entrance.awg.is_some(),
+        Err(_) => false,
+    };
+    let body = html::user_new_sheet(awg_ready);
+    Reply::html(200, html::inject_nonce(&body, shared.nonce()))
+}
+
+/// `GET /frag/user-edit?user=<имя|id>` — тело модалки существующей учётки.
+fn user_edit_frag(query: &str, state_path: &Path, shared: &Shared, ctx: &UsersCtx) -> Reply {
     let form = parse_form(query).unwrap_or_default();
-    let needle = form
-        .get("user")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let Some(needle) = needle else {
-        return Reply::text(400, "не указан пользователь");
+    let needle = match form.get("user").map(|value| value.trim().to_string()) {
+        Some(value) if !value.is_empty() => value,
+        _ => return Reply::text(400, "не указан пользователь"),
     };
     let state = match crate::cli::load_state(state_path) {
         Ok(state) => state,
         Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
     };
     match state.find_user(&needle) {
-        Ok(user) => user_params_reply(&state, user, ctx, None, false),
+        Ok(user) => sheet_reply(&state, Some(user), shared, ctx, None, true, false),
         Err(_) => Reply::text(404, "пользователь не найден"),
     }
 }
@@ -907,7 +1002,18 @@ fn user_sub(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> R
     if !user.enabled {
         note = Some("учётка отключена — по этой ссылке подписка отдаст 403".to_string());
     }
-    user_params_reply(&candidate, user, ctx, note, true)
+    user_action_reply(
+        &candidate,
+        Some(user),
+        shared,
+        ctx,
+        form.field("from") == "modal",
+        ActionOutcome {
+            note,
+            ok: true,
+            sub_text: true,
+        },
+    )
 }
 
 /// `POST /action/users-apply`: рендер → `xray run -test` → замена → рестарт →
@@ -1715,6 +1821,109 @@ mod tests {
 
     /// Сводка состояния (`GET /frag/rail`): счётчики из состояния, отметка о
     /// неприменённом и применение прямо из шапки — ответом приходит сводка.
+    /// Диалог учётки: параметры, действия и OOB-обновление таблицы; действия из
+    /// диалога возвращают диалог, а удаление оставляет пустое тело (модалка
+    /// закрывается).
+    #[test]
+    fn user_modal_shows_sheet_and_actions_update_it() {
+        let (temp, dir) = users_state("sheet");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        let lock = users_applier(&temp.path);
+
+        let reply = route_ctx(
+            "GET",
+            "/frag/user-edit?user=1",
+            "",
+            &shared,
+            &lock,
+            &temp.path,
+            &ctx,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("id=\"sheet-title\""), "{}", reply.body);
+        assert!(reply.body.contains("Отключить доступ"), "{}", reply.body);
+        assert!(reply
+            .body
+            .contains("vless://11111111-1111-1111-1111-111111111111"));
+        // таблица за диалогом приходит тем же ответом
+        assert!(
+            reply.body.contains("hx-swap-oob=\"true\""),
+            "нет OOB-обновления таблицы: {}",
+            reply.body
+        );
+        assert!(!reply.body.contains("{nonce}"), "носитель не подставлен");
+
+        let reply = post_users(
+            "/action/user-disable",
+            &format!("nonce={}&user=1&from=modal", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert!(reply.body.contains("id=\"sheet-title\""), "{}", reply.body);
+        assert!(reply.body.contains("доступ отключён"), "{}", reply.body);
+        assert!(reply.body.contains("Включить доступ"), "{}", reply.body);
+        assert!(reply.body.contains("hx-swap-oob=\"true\""));
+        assert_eq!(shared.pending_ops(true), Some(1));
+
+        // удаление: тело диалога пустое (JS закрывает модалку), таблица обновлена
+        let reply = post_users(
+            "/action/user-remove",
+            &format!("nonce={}&user=1&from=modal", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert!(!reply.body.contains("sheet-title"), "{}", reply.body);
+        assert!(reply.body.contains("hx-swap-oob=\"true\""));
+        assert!(reply.body.contains("удалён"), "{}", reply.body);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Диалог «новая учётка» открывается из вкладки и создаёт учётку, не
+    /// закрывая диалог: сразу видно параметры.
+    #[test]
+    fn user_new_sheet_creates_account_and_stays_open() {
+        let (temp, dir) = users_state("sheet-new");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        let lock = users_applier(&temp.path);
+
+        let reply = route_ctx(
+            "GET",
+            "/frag/user-new",
+            "",
+            &shared,
+            &lock,
+            &temp.path,
+            &ctx,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("Новая учётка"), "{}", reply.body);
+
+        let reply = post_users(
+            "/action/user-add",
+            &format!("nonce={}&name=планшет&from=modal", shared.nonce()),
+            &shared,
+            &ctx,
+            &temp.path,
+        );
+        assert!(reply.body.contains("id=\"sheet-title\""), "{}", reply.body);
+        assert!(reply.body.contains("планшет"), "{}", reply.body);
+        assert!(reply.body.contains("hx-swap-oob=\"true\""));
+        assert_eq!(
+            crate::cli::load_state(&temp.path)
+                .unwrap()
+                .users
+                .iter()
+                .filter(|user| user.name == "планшет")
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn rail_counts_users_and_applies_from_header() {
         let (temp, dir) = users_state("rail");
@@ -1918,7 +2127,7 @@ mod tests {
 
         let reply = route_ctx(
             "GET",
-            "/frag/user-params?user=1",
+            "/frag/user-edit?user=1",
             "",
             &shared,
             &users_applier(&temp.path),
@@ -1931,7 +2140,7 @@ mod tests {
             .contains("vless://11111111-1111-1111-1111-111111111111"));
         assert!(reply.body.contains("flow=xtls-rprx-vision"));
         assert!(reply.body.contains("PublicKey"));
-        assert!(reply.body.contains("Подписка не выпускалась"));
+        assert!(reply.body.contains("ещё не выпускалась"));
         // ни приватных ключей, ни секрета входа
         let state = crate::cli::load_state(&temp.path).unwrap();
         assert!(!reply.body.contains(&state.entrance.reality.private_key));
@@ -1945,7 +2154,7 @@ mod tests {
         assert_eq!(
             route_ctx(
                 "GET",
-                "/frag/user-params",
+                "/frag/user-edit",
                 "",
                 &shared,
                 &users_applier(&temp.path),
@@ -1958,7 +2167,7 @@ mod tests {
         assert_eq!(
             route_ctx(
                 "GET",
-                "/frag/user-params?user=99",
+                "/frag/user-edit?user=99",
                 "",
                 &shared,
                 &users_applier(&temp.path),
@@ -1979,7 +2188,7 @@ mod tests {
 
         let reply = post_users(
             "/action/user-sub",
-            &format!("nonce={}&user=1", shared.nonce()),
+            &format!("nonce={}&user=1&from=modal", shared.nonce()),
             &shared,
             &ctx,
             &temp.path,
@@ -2008,7 +2217,7 @@ mod tests {
         // текст подписки — он выдаётся вместе с выпуском/ротацией
         let again = route_ctx(
             "GET",
-            "/frag/user-params?user=1",
+            "/frag/user-edit?user=1",
             "",
             &shared,
             &users_applier(&temp.path),
@@ -2024,7 +2233,7 @@ mod tests {
 
         let reply = post_users(
             "/action/user-token-reset",
-            &format!("nonce={}&user=1", shared.nonce()),
+            &format!("nonce={}&user=1&from=modal", shared.nonce()),
             &shared,
             &ctx,
             &temp.path,

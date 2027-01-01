@@ -107,6 +107,8 @@ pub struct ConnectionRing {
     rows: HashMap<RowKey, ConnRow>,
     /// Сколько строк лога не распознано (индикатор на экране).
     pub skipped: u64,
+    /// Сколько строк — пробы контроллера перебора (в список не попадают).
+    pub probes: u64,
     /// Сколько всего строк обработано (включая api-шум).
     pub parsed: u64,
 }
@@ -118,15 +120,21 @@ impl ConnectionRing {
             order: VecDeque::new(),
             rows: HashMap::new(),
             skipped: 0,
+            probes: 0,
             parsed: 0,
         }
     }
 
-    /// Добавить разобранную строку. Строки служебного api-инбаунда
-    /// учитываются в счётчиках, но в список не попадают.
+    /// Добавить разобранную строку. Строки служебного api-инбаунда и пробы
+    /// контроллера перебора учитываются в счётчиках, но в список не попадают:
+    /// иначе опрос путей забивает ленту реальных подключений.
     pub fn push(&mut self, entry: &AccessEntry) {
         self.parsed += 1;
         if is_api_noise(entry) {
+            return;
+        }
+        if is_probe(entry) {
+            self.probes += 1;
             return;
         }
         let key = RowKey {
@@ -184,6 +192,52 @@ impl ConnectionRing {
 
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+}
+
+/// Проба контроллера перебора: соединение ушло через пробный SOCKS-инбаунд
+/// пути (`socks-<exit>-<вид>` — их рисует `render`), и ходит только для проб.
+fn is_probe(entry: &AccessEntry) -> bool {
+    entry
+        .inbound
+        .as_deref()
+        .is_some_and(|tag| tag.starts_with("socks-"))
+        || entry
+            .outbound
+            .as_deref()
+            .is_some_and(|tag| tag.starts_with("socks-"))
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    fn entry(inbound: &str, at_ms: u64) -> AccessEntry {
+        AccessEntry {
+            at_ms,
+            from: "tcp:198.51.100.9:40000".to_string(),
+            accepted: true,
+            target: "tcp:speed.cloudflare.com:443".to_string(),
+            inbound: Some(inbound.to_string()),
+            outbound: Some("se-reality".to_string()),
+            reason: None,
+            email: Some("user-2-reality".to_string()),
+        }
+    }
+
+    /// Пробы контроллера перебора (SOCKS-инбаунды путей) не забивают ленту
+    /// реальных подключений, но остаются видимым числом.
+    #[test]
+    fn probe_rows_counted_separately() {
+        let mut ring = ConnectionRing::new(10);
+        ring.push(&entry("socks-se-reality", 1_000));
+        ring.push(&entry("socks-se-reality", 2_000));
+        ring.push(&entry("reality-in", 3_000));
+        assert_eq!(ring.parsed, 3);
+        assert_eq!(ring.probes, 2);
+        let rows = ring.rows();
+        assert_eq!(rows.len(), 1, "проба попала в список подключений");
+        assert_eq!(rows[0].inbound.as_deref(), Some("reality-in"));
     }
 }
 
@@ -724,8 +778,9 @@ mod tests {
         }
         assert_eq!(ring.skipped, 0);
         assert_eq!(ring.parsed, 6);
-        // api-шум отброшен, остались четыре направления + одно из них с email
-        assert_eq!(ring.len(), 5);
+        // api-шум отброшен, пробы контроллера (socks-*) считаются отдельно
+        assert_eq!(ring.probes, 3);
+        assert_eq!(ring.len(), 2);
         let rows = ring.rows();
         let figma = rows
             .iter()
@@ -738,10 +793,15 @@ mod tests {
             .rows()
             .iter()
             .any(|r| r.outbound.as_deref() == Some("se-reality")));
-        assert!(ring
+        // fr-reality в этом логе ходил только через пробный socks-инбаунд —
+        // в списке его быть не должно, но в разборе строка видна
+        assert!(!ring
             .rows()
             .iter()
             .any(|r| r.outbound.as_deref() == Some("fr-reality")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("socks-fr-reality") && line.contains("fr-reality")));
     }
 
     #[test]

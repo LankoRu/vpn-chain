@@ -32,6 +32,8 @@ pub struct Snapshot {
     pub rows: Vec<ConnRow>,
     /// Сколько строк лога не распознано.
     pub skipped: u64,
+    /// Сколько строк — пробы контроллера перебора (скрыты из списка).
+    pub probes: u64,
     /// Сколько строк лога обработано всего.
     pub parsed: u64,
     /// Размер кольца (для подписи).
@@ -45,6 +47,7 @@ pub struct Snapshot {
 pub struct RowsCache {
     pub rows: Vec<ConnRow>,
     pub skipped: u64,
+    pub probes: u64,
     pub parsed: u64,
     pub capacity: usize,
 }
@@ -132,6 +135,7 @@ impl Shared {
             status,
             rows: rows.rows,
             skipped: rows.skipped,
+            probes: rows.probes,
             parsed: rows.parsed,
             capacity: rows.capacity,
             nonce: String::new(),
@@ -144,10 +148,18 @@ impl Shared {
     }
 
     /// Положить свежий список подключений (дешёвый путь, без `xray api`).
-    pub fn set_rows(&self, rows: Vec<ConnRow>, skipped: u64, parsed: u64, capacity: usize) {
+    pub fn set_rows(
+        &self,
+        rows: Vec<ConnRow>,
+        skipped: u64,
+        probes: u64,
+        parsed: u64,
+        capacity: usize,
+    ) {
         *self.rows.lock().expect("замок строк") = RowsCache {
             rows,
             skipped,
+            probes,
             parsed,
             capacity,
         };
@@ -395,6 +407,7 @@ pub fn serve(opts: &PanelOptions) -> anyhow::Result<()> {
                     shared.set_rows(
                         guard.ring.rows().into_iter().cloned().collect(),
                         guard.ring.skipped,
+                        guard.ring.probes,
                         guard.ring.parsed,
                         capacity,
                     );
@@ -607,7 +620,7 @@ mod tests {
             accepted: true,
             email: None,
         };
-        shared.set_rows(vec![row.clone()], 1, 9, 300);
+        shared.set_rows(vec![row.clone()], 1, 0, 9, 300);
         assert!(
             shared.snapshot().is_none(),
             "без статуса снимок не собирается"
@@ -624,7 +637,7 @@ mod tests {
         assert_eq!(snapshot.capacity, 300);
         assert_eq!(snapshot.status.generated_at_ms, 12345);
         // быстрое обновление списка не трогает статус
-        shared.set_rows(vec![row.clone(), row], 2, 20, 300);
+        shared.set_rows(vec![row.clone(), row], 2, 0, 20, 300);
         let again = shared.snapshot().unwrap();
         assert_eq!(again.rows.len(), 2);
         assert_eq!(again.status.generated_at_ms, 12345);
