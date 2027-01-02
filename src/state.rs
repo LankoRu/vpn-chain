@@ -120,6 +120,12 @@ pub struct User {
     pub reality_uuid: String,
     /// Identity на AWG-входе (публичный ключ пира).
     pub awg_public_key: String,
+    /// Приватный ключ AWG-клиента, если пару выпускал сервер (m11): тогда в
+    /// панели доступен импортируемый конфиг (копировать/скачать). `None` —
+    /// ключи на стороне клиента, конфиг не выпускается. Секрет: state — 0600,
+    /// в подписку/логи/наружу поле не попадает.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awg_client_private_key: Option<String>,
     /// IP-адрес пира на AWG-входе (в подсети [`AwgInbound::subnet`]).
     pub awg_address: IpAddr,
     /// Учётка активна. `false` — пользователь отсутствует в живом конфиге
@@ -152,6 +158,7 @@ impl User {
             awg_address,
             enabled: true,
             sub_token: None,
+            awg_client_private_key: None,
         }
     }
 
@@ -536,6 +543,8 @@ pub enum StateError {
     EmptyUserAwgPublicKey(String),
     #[error("AWG public key `{0}` уже используется")]
     DuplicateUserAwgPublicKey(String),
+    #[error("у пользователя `{0}` приватный ключ AWG не соответствует публичному")]
+    AwgKeyPairMismatch(String),
     #[error("AWG-адрес пира {0} уже используется")]
     DuplicateUserAwgAddress(IpAddr),
     #[error("AWG-адрес пира {peer} пользователя `{user}` вне подсети входа {subnet}")]
@@ -712,6 +721,14 @@ impl State {
                     user.awg_public_key.clone(),
                 ));
             }
+            // выпущенный сервером приватник обязан соответствовать публичному
+            if let Some(private) = &user.awg_client_private_key {
+                let derived = crate::awg::x25519_public(private)
+                    .map_err(|_| StateError::AwgKeyPairMismatch(user.name.clone()))?;
+                if derived != user.awg_public_key {
+                    return Err(StateError::AwgKeyPairMismatch(user.name.clone()));
+                }
+            }
             if !awg_addresses.insert(user.awg_address) {
                 return Err(StateError::DuplicateUserAwgAddress(user.awg_address));
             }
@@ -841,10 +858,11 @@ impl State {
         Ok(removed)
     }
 
-    /// Меняет AWG-identity пользователя: публичный ключ пира и (опционально)
+    /// Меняет AWG-identity пользователя: публичный ключ пира, приватный ключ
+    /// клиента (None — очищает: ключи на стороне клиента) и (опционально)
     /// туннельный адрес. Используется выпуском клиентского конфига входа
-    /// (`awg client`): сервер генерирует пару и записывает публичный ключ,
-    /// либо принимает ключ, сгенерированный на клиенте.
+    /// (`awg client`, действие панели): сервер генерирует пару и записывает
+    /// оба ключа, либо принимает ключ, сгенерированный на клиенте.
     ///
     /// Валидация — полным `validate()` на клоне: пустой/дублирующийся ключ,
     /// чужой адрес или неизвестный пользователь отклоняются, состояние при
@@ -853,6 +871,7 @@ impl State {
         &mut self,
         user: &str,
         public_key: &str,
+        client_private_key: Option<&str>,
         address: Option<IpAddr>,
     ) -> Result<(), StateError> {
         let mut candidate = self.clone();
@@ -862,6 +881,10 @@ impl State {
             .find(|found| found.name == user)
             .ok_or_else(|| StateError::UserNotFound(user.to_string()))?;
         found.awg_public_key = public_key.trim().to_string();
+        found.awg_client_private_key = client_private_key
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         if let Some(address) = address {
             found.awg_address = address;
         }
@@ -1167,6 +1190,7 @@ mod tests {
                 awg_address: "10.9.0.2".parse().unwrap(),
                 enabled: true,
                 sub_token: None,
+                awg_client_private_key: None,
             }],
             exits: vec![sample_exit("se", FWMARK_BASE)],
             pins: vec![Pin {
@@ -1277,6 +1301,7 @@ mod tests {
             awg_address: "10.9.0.2".parse().unwrap(),
             enabled: true,
             sub_token: None,
+            awg_client_private_key: None,
         });
         assert_eq!(
             state.validate().unwrap_err(),
@@ -1498,11 +1523,38 @@ mod tests {
         assert_eq!(state.pins.len(), 1);
     }
 
+    /// Выпущенный сервером приватник обязан соответствовать публичному (m11).
+    #[test]
+    fn awg_client_private_key_must_match_public() {
+        let (private, public) = crate::awg::generate_awg_keypair().unwrap();
+        let mut state = sample_state();
+        // согласованная пара проходит
+        state
+            .set_user_awg_identity("alice", &public, Some(&private), None)
+            .unwrap();
+        assert_eq!(
+            state.users[0].awg_client_private_key.as_deref(),
+            Some(private.as_str())
+        );
+        // чужой публичный ключ при сохранённом приватнике — отказ
+        let mut broken = state.clone();
+        broken.users[0].awg_public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string();
+        assert_eq!(
+            broken.validate().unwrap_err(),
+            StateError::AwgKeyPairMismatch("alice".to_string())
+        );
+        // пустой приватник трактуется как «ключей сервера нет»
+        state
+            .set_user_awg_identity("alice", "awg-alice", Some("  "), None)
+            .unwrap();
+        assert_eq!(state.users[0].awg_client_private_key, None);
+    }
+
     #[test]
     fn set_user_awg_identity_validates_without_mutation() {
         let mut state = sample_state();
         state
-            .set_user_awg_identity("alice", "new-public-key", None)
+            .set_user_awg_identity("alice", "new-public-key", None, None)
             .unwrap();
         assert_eq!(state.users[0].awg_public_key, "new-public-key");
         // остальные поля не тронуты
@@ -1515,20 +1567,22 @@ mod tests {
         // неизвестный пользователь
         let before = state.clone();
         assert_eq!(
-            state.set_user_awg_identity("bob", "key", None).unwrap_err(),
+            state
+                .set_user_awg_identity("bob", "key", None, None)
+                .unwrap_err(),
             StateError::UserNotFound("bob".to_string())
         );
         // пустой ключ
         assert_eq!(
             state
-                .set_user_awg_identity("alice", "  ", None)
+                .set_user_awg_identity("alice", "  ", None, None)
                 .unwrap_err(),
             StateError::EmptyUserAwgPublicKey("alice".to_string())
         );
         // адрес вне подсети входа
         assert_eq!(
             state
-                .set_user_awg_identity("alice", "key", Some("10.10.0.9".parse().unwrap()))
+                .set_user_awg_identity("alice", "key", None, Some("10.10.0.9".parse().unwrap()),)
                 .unwrap_err(),
             StateError::UserAwgAddressOutsideSubnet {
                 user: "alice".to_string(),
@@ -1621,6 +1675,7 @@ mod tests {
             awg_address: "10.9.0.3".parse().unwrap(),
             enabled: true,
             sub_token: None,
+            awg_client_private_key: None,
         });
         assert_eq!(
             state.validate().unwrap_err(),
@@ -1639,6 +1694,7 @@ mod tests {
             awg_address: "10.9.0.3".parse().unwrap(),
             enabled: true,
             sub_token: None,
+            awg_client_private_key: None,
         });
         assert_eq!(
             state.validate().unwrap_err(),

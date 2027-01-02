@@ -14,7 +14,7 @@
 //! * `api statssys` → плоский объект с `Uptime`, `NumGoroutine` и т.п.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -186,6 +186,10 @@ pub struct AccessLogFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PanelStatus {
     pub generated_at_ms: u64,
+    /// Ресурсы сервера из `/proc` (m11): None — файлов нет (не Linux) или
+    /// не разобрались; чипы в сводке тогда не показываются.
+    #[serde(default)]
+    pub sys: Option<SysInfo>,
     /// Смещение локальной зоны (сек) — для человекочитаемых меток времени.
     pub local_offset_secs: i64,
     pub exits: Vec<ExitRow>,
@@ -224,6 +228,7 @@ impl PanelStatus {
     pub(crate) fn empty_for_test() -> Self {
         Self {
             generated_at_ms: 0,
+            sys: None,
             local_offset_secs: 0,
             exits: Vec::new(),
             global: None,
@@ -267,6 +272,132 @@ pub fn balancer_tags(state: &State) -> Vec<(String, Option<String>)> {
 }
 
 /// Собрать снимок для панели.
+/// Ресурсы входа: память/swap в кКиБ, loadavg в тисячных, число ядер
+/// (`/proc/meminfo`, `/proc/loadavg`, `/proc/cpuinfo` — только локальное
+/// чтение, никаких проб).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SysInfo {
+    pub mem_total_kb: u64,
+    pub mem_avail_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+    /// loadavg 1/5/15 мин, тысячными долями (Eq без float).
+    pub load_milli: [u32; 3],
+    pub cores: u32,
+}
+
+impl SysInfo {
+    #[must_use]
+    pub fn mem_used_kb(&self) -> u64 {
+        self.mem_total_kb.saturating_sub(self.mem_avail_kb)
+    }
+
+    #[must_use]
+    pub fn swap_used_kb(&self) -> u64 {
+        self.swap_total_kb.saturating_sub(self.swap_free_kb)
+    }
+
+    /// Нагрузка за 1 минуту на одно ядро.
+    #[must_use]
+    pub fn load_per_core(&self) -> f64 {
+        f64::from(self.load_milli[0]) / 1000.0 / f64::from(self.cores.max(1))
+    }
+
+    /// Свободно меньше 10% памяти — тревожно (na RU мало RAM).
+    #[must_use]
+    pub fn mem_critical(&self) -> bool {
+        self.mem_total_kb > 0 && self.mem_avail_kb * 10 < self.mem_total_kb
+    }
+
+    /// Заполнено больше половины swap — тревожно.
+    #[must_use]
+    pub fn swap_critical(&self) -> bool {
+        self.swap_total_kb > 0 && self.swap_used_kb() * 2 > self.swap_total_kb
+    }
+
+    /// Процессу входа тяжело: load на ядро выше единицы.
+    #[must_use]
+    pub fn load_critical(&self) -> bool {
+        self.load_per_core() > 1.0
+    }
+}
+
+/// Разбор `/proc/meminfo`: (MemTotal, MemAvailable, SwapTotal, SwapFree) в кКиБ.
+/// MemAvailable нет на древних ядрах — None (блок не показываем).
+#[must_use]
+pub fn parse_meminfo(text: &str) -> Option<(u64, u64, u64, u64)> {
+    let mut total = None;
+    let mut avail = None;
+    let mut swap_total = None;
+    let mut swap_free = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(kb) = value
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key.trim() {
+            "MemTotal" => total = Some(kb),
+            "MemAvailable" => avail = Some(kb),
+            "SwapTotal" => swap_total = Some(kb),
+            "SwapFree" => swap_free = Some(kb),
+            _ => {}
+        }
+    }
+    Some((total?, avail?, swap_total?, swap_free?))
+}
+
+/// Разбор `/proc/loadavg`: три значения тысячными долями.
+#[must_use]
+pub fn parse_loadavg(text: &str) -> Option<[u32; 3]> {
+    let mut out = [0u32; 3];
+    for (slot, token) in out.iter_mut().zip(text.split_whitespace().take(3)) {
+        let secs: f64 = token.parse().ok()?;
+        if !secs.is_finite() || secs < 0.0 || secs > f64::from(u32::MAX) / 1000.0 {
+            return None;
+        }
+        *slot = (secs * 1000.0).round() as u32;
+    }
+    Some(out)
+}
+
+/// Число процессоров в `/proc/cpuinfo` (строки `processor\t: N`).
+#[must_use]
+pub fn count_cores(cpuinfo: &str) -> u32 {
+    u32::try_from(
+        cpuinfo
+            .lines()
+            .filter(|line| line.trim_start().starts_with("processor"))
+            .count(),
+    )
+    .unwrap_or(1)
+    .max(1)
+}
+
+/// Чтение ресурсов с живого `/proc` (путь параметризован для тестов).
+#[must_use]
+pub fn read_sys(proc_root: &Path) -> Option<SysInfo> {
+    let (mem_total_kb, mem_avail_kb, swap_total_kb, swap_free_kb) =
+        parse_meminfo(&std::fs::read_to_string(proc_root.join("meminfo")).ok()?)?;
+    let load_milli = parse_loadavg(&std::fs::read_to_string(proc_root.join("loadavg")).ok()?)?;
+    let cores = std::fs::read_to_string(proc_root.join("cpuinfo"))
+        .map(|text| count_cores(&text))
+        .unwrap_or(1);
+    Some(SysInfo {
+        mem_total_kb,
+        mem_avail_kb,
+        swap_total_kb,
+        swap_free_kb,
+        load_milli,
+        cores,
+    })
+}
+
 pub fn collect(
     state: &State,
     api: &mut dyn XrayApi,
@@ -431,6 +562,8 @@ pub fn collect(
 
     PanelStatus {
         generated_at_ms: now_ms,
+        // ресурсы входа: только локальное чтение /proc (m11)
+        sys: read_sys(Path::new("/proc")),
         local_offset_secs,
         exits,
         global,

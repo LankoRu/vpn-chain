@@ -67,6 +67,10 @@ pub struct Shared {
     divergent: Arc<std::sync::atomic::AtomicBool>,
     /// Применение идёт (защита от двойного нажатия и параллельных).
     applying: Arc<std::sync::atomic::AtomicBool>,
+    /// Описания неприменённых изменений (m11): newest вниз, кап по размеру.
+    /// Живёт в памяти панели: после рестарта список пуст (остаётся общий
+    /// признак divergent), первая же операция снова его наполняет.
+    pending_journal: Arc<Mutex<Vec<String>>>,
 }
 
 impl Shared {
@@ -81,6 +85,7 @@ impl Shared {
             pending_ops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             divergent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             applying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_journal: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -88,6 +93,19 @@ impl Shared {
     pub fn note_user_op(&self) {
         self.pending_ops
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Добавить пункт в журнал неприменённых изменений ( newest в начало).
+    pub fn note_pending(&self, text: &str) {
+        let mut journal = self.pending_journal.lock().expect("замок журнала");
+        journal.insert(0, text.to_string());
+        journal.truncate(50);
+    }
+
+    /// Текущий журнал неприменённых изменений.
+    #[must_use]
+    pub fn pending_journal(&self) -> Vec<String> {
+        self.pending_journal.lock().expect("замок журнала").clone()
     }
 
     /// Пометить, что конфиг на диске не соответствует состоянию.
@@ -124,6 +142,7 @@ impl Shared {
             self.pending_ops
                 .store(0, std::sync::atomic::Ordering::Relaxed);
             self.set_divergent(false);
+            self.pending_journal.lock().expect("замок журнала").clear();
         }
     }
 

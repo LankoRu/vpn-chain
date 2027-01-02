@@ -1,29 +1,44 @@
 # Tasks
 
-## 1. Скачивание конфига AWG
+## 1. Стабильный конфиг AWG (приватник в state)
 
-- [x] 1.1 `Reply`: поле `headers: Vec<(String, String)>`, конструкторы
-  пустой вектор, builder `with_header`; цикл отдачи добавляет заголовки.
-- [x] 1.2 Маршрут `GET /awg-conf?user=…&nonce=…`: проверка nonce → новая
-  пара ключей → `set_user_awg_identity` → `entrance_client_config` →
-  сохранение state → `note_user_op` + `mark_dirty` → ответ `text/plain` с
-  `Content-Disposition: attachment; filename="vpn-chain-awg-<id>.conf"` и
-  `Cache-Control: no-store`; отказы 403/404/500 без изменения state.
-- [x] 1.3 `user_modal`: под textarea параметров AWG — ссылка-кнопка
-  «Скачать конфиг AWG (.conf)» (`{nonce}` через inject_nonce) и
-  предупреждение про ротацию/«Применить к входу»; правка текстов «только
-  CLI» во вкладке и в листе «новая учётка».
+- [x] 1.1 `state.rs`: `User.awg_client_private_key: Option<String>` (serde
+  default/skip), `set_user_awg_identity` + параметр приватника, валидация
+  парности ключей.
+- [x] 1.2 `users.rs`: `add_user` кладёт выпущенный приватник в учётку;
+  `cli.rs`: обновить вызовы (issue/full → Some, `--public-key` → None).
+- [x] 1.3 `panel/server.rs`: `sheet_data` собирает `entrance_client_config`
+  из сохранённого приватника; `GET /awg-conf` без мутации (403/404/409/200,
+  attachment+no-store); `POST /action/user-awg-issue` через `user_mutation`.
+- [x] 1.4 `panel/html.rs`: в модалке — textarea полного конфига (копировать)
+  + ссылка скачивания; при отсутствии приватника — объяснение + кнопка
+  «Выпустить конфиг AWG» с hx-confirm; правка текстов вкладки/новой учётки.
 
-## 2. Диалог не переоткрывается опросами
+## 2. Список неприменённых изменений
 
-- [x] 2.1 `PAGE_JS`: `htmx:afterSwap` принимает событие; `syncSheet()` —
-  только когда цель свопа `#sheet-body`; комментарий обновить.
+- [x] 2.1 `Shared`: журнал `Vec<String>` (push/clear, cap), очистка при
+  успешном применении.
+- [x] 2.2 `user_mutation`: запись человекочитаемого итога при `affects_config`.
+- [x] 2.3 `users_pending`: баннер перечисляет пункты + число; без журнала и
+  с divergent — общая строка.
 
-## 3. Проверки
+## 3. Ресурсы сервера
 
-- [x] 3.1 Юнит-тесты: маршрут отдаёт файл с приватником и заголовками,
-  меняет публичный ключ в state и pending_ops; неверный nonce — 403 без
-  изменений; в модалке есть ссылка скачивания; нет `entrance.awg` — нет
-  кнопки; `PAGE_JS` больше не зовёт `syncSheet` на любой своп.
-- [x] 3.2 `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` зелёные;
-  `openspec validate m11-awg-conf-file` проходит.
+- [x] 3.1 `status.rs`: парсеры `/proc/meminfo`, `/proc/loadavg`, ядер; поле
+  `Sys` в снимке (None без /proc).
+- [x] 3.2 `html.rs`: чипы RAM/swap/CPU в сводке шапки, warning-стиль при
+  нехватке памяти/swap; автообновление общим циклом rail.
+
+## 4. Диалог не переоткрывается опросами
+
+- [x] 4.1 `PAGE_JS`: `htmx:afterSwap` принимает событие; `syncSheet()` —
+  только когда цель свопа `#sheet-body`.
+
+## 5. Проверки
+
+- [x] 5.1 Тесты: парность ключей в state; conf в модалке == файл GET
+  `/awg-conf`; GET не меняет state/journal; issue-действие ротит и пишет
+  журнал; баннер со списком; очистка после apply; парсеры /proc на фикстурах;
+  `PAGE_JS`-гейт; обновление существующих тестов модалки/выдачи.
+- [x] 5.2 `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`;
+  `openspec validate m11-awg-conf-file`.

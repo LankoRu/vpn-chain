@@ -271,6 +271,7 @@ pub fn issue_user(state: &State, draft: UserDraft) -> Result<IssuedUser, UserErr
         name,
         reality_uuid,
         awg_public_key,
+        awg_client_private_key: client_private.clone(),
         awg_address,
         enabled: true,
         sub_token: None,

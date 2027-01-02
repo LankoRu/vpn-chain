@@ -317,6 +317,15 @@ main { padding: var(--s3) clamp(12px, 3vw, 28px) 0; }
 .pill.ok { color: var(--live); background: var(--live-bg); border-color: transparent; }
 .pill.warn { color: var(--risk); background: var(--risk-bg); border-color: transparent; }
 .pill.dead { color: var(--down); background: var(--down-bg); border-color: transparent; }
+
+/* список неприменённых операций под баннером (m11) */
+.pending-list {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  font-size: var(--fs-s);
+  color: var(--ink-2);
+}
+.pending-list li { margin: 2px 0; }
 .mark.sel { color: var(--ink); border-color: var(--ink-2); }
 .mark.pin { color: var(--risk); border-color: color-mix(in srgb, var(--risk) 40%, transparent); }
 .mark.off { color: var(--muted); text-decoration: line-through; }

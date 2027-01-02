@@ -85,6 +85,7 @@ fn base_state() -> State {
             awg_address: "10.9.0.2".parse().unwrap(),
             enabled: true,
             sub_token: None,
+            awg_client_private_key: None,
         }],
         exits: vec![],
         pins: vec![],
@@ -245,6 +246,7 @@ fn matrix() -> Vec<(&'static str, State)> {
         awg_address: "10.9.0.3".parse().unwrap(),
         enabled: true,
         sub_token: Some("ab".repeat(16)),
+        awg_client_private_key: None,
     });
     many_users.users.push(User {
         id: 3,
@@ -254,6 +256,7 @@ fn matrix() -> Vec<(&'static str, State)> {
         awg_address: "10.9.0.4".parse().unwrap(),
         enabled: false,
         sub_token: None,
+        awg_client_private_key: None,
     });
     cases.push(("три пользователя, один отключён", many_users.clone()));
 

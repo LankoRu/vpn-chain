@@ -152,6 +152,7 @@ fn sample_state() -> State {
             awg_address: "10.9.0.2".parse().unwrap(),
             enabled: true,
             sub_token: None,
+            awg_client_private_key: None,
         }],
         exits: vec![Exit {
             name: "se".to_string(),

@@ -615,6 +615,7 @@ mod tests {
                 awg_address: "10.9.0.2".parse().unwrap(),
                 enabled: true,
                 sub_token: None,
+                awg_client_private_key: None,
             }],
             exits: vec![
                 Exit {
@@ -896,6 +897,7 @@ mod tests {
             awg_address: "10.9.0.3".parse().unwrap(),
             enabled: false,
             sub_token: None,
+            awg_client_private_key: None,
         });
         let config = render_value(&state, &sample_lists()).expect("рендер");
         let inbound = inbound(&config, "reality-in");

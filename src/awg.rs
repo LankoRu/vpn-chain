@@ -413,6 +413,7 @@ mod tests {
             awg_address: address.parse().unwrap(),
             enabled: true,
             sub_token: None,
+            awg_client_private_key: None,
         }
     }
 

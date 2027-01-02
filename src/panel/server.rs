@@ -374,6 +374,7 @@ fn route_inner<A: XrayApi>(
         ("POST", "/action/user-remove") => user_remove(body, shared, state_path, ctx),
         ("POST", "/action/user-sub") => user_sub(body, shared, state_path, ctx),
         ("POST", "/action/user-token-reset") => user_token_reset(body, shared, state_path, ctx),
+        ("POST", "/action/user-awg-issue") => user_awg_issue(body, shared, state_path, ctx),
         ("POST", "/action/users-apply") => users_apply(body, shared, state_path, ctx),
         ("GET", "/awg-conf") => awg_conf_reply(query, state_path, shared),
         // Персональная подписка (M5): секрет — сам токен в пути, поэтому этот
@@ -415,11 +416,11 @@ fn subscription_reply(token: &str, state_path: &Path) -> Reply {
 }
 
 /// `GET /awg-conf?user=<имя|id>&nonce=<токен>`: выдача файла конфига
-/// AmneziaWG для учётки — семантика CLI `awg client`, но без ожидания
-/// ручного ввода параметров. Выдача ротирует AWG-identity: пара генерируется
-/// на сервере, публичный ключ идёт в state, приватный — только в файл
-/// (в состояние и логи он не попадает). Новый пир окажется в живом интерфейсе
-/// после «Применить к входу» — операция отмечает неприменённые изменения.
+/// AmneziaWG для учётки — тот же импортируемый конфиг, что показан текстом
+/// в диалоге. Только чтение: пара хранится в state с момента выпуска
+/// (`user add` без `--public-key`, «Выпустить конфиг AWG» или CLI
+/// `awg client`); GET ничего не меняет. Ротация — отдельное действие
+/// `POST /action/user-awg-issue`.
 fn awg_conf_reply(query: &str, state_path: &Path, shared: &Shared) -> Reply {
     let form = parse_form(query).unwrap_or_default();
     if !shared.check_nonce(form.get("nonce").map(String::as_str).unwrap_or("")) {
@@ -429,21 +430,24 @@ fn awg_conf_reply(query: &str, state_path: &Path, shared: &Shared) -> Reply {
         Some(value) if !value.is_empty() => value,
         _ => return Reply::text(400, "не указан пользователь"),
     };
-    let mut state = match crate::cli::load_state(state_path) {
+    let state = match crate::cli::load_state(state_path) {
         Ok(state) => state,
         Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
     };
-    let (name, id) = match state.find_user(&needle) {
-        Ok(user) => (user.name.clone(), user.id),
+    let (name, id, client_private) = match state.find_user(&needle) {
+        Ok(user) => (
+            user.name.clone(),
+            user.id,
+            user.awg_client_private_key.clone(),
+        ),
         Err(_) => return Reply::text(404, "пользователь не найден"),
     };
-    let (client_private, client_public) = match crate::awg::generate_awg_keypair() {
-        Ok(pair) => pair,
-        Err(error) => return Reply::text(500, format!("генерация пары ключей: {error}")),
+    let Some(client_private) = client_private else {
+        return Reply::text(
+            409,
+            "конфиг не выпущен: ключи на стороне клиента — сначала «Выпустить конфиг AWG»",
+        );
     };
-    if let Err(error) = state.set_user_awg_identity(&name, &client_public, None) {
-        return Reply::text(500, format!("смена AWG-identity: {error}"));
-    }
     let config = match crate::awg::entrance_client_config(
         &state,
         &name,
@@ -455,11 +459,6 @@ fn awg_conf_reply(query: &str, state_path: &Path, shared: &Shared) -> Reply {
         Ok(config) => config,
         Err(error) => return Reply::text(500, format!("сборка конфига: {error}")),
     };
-    if let Err(error) = crate::cli::save_state(state_path, &state) {
-        return Reply::text(500, format!("запись состояния: {error}"));
-    }
-    shared.note_user_op();
-    shared.mark_dirty();
     // Имя файла — по id: имена пользователей кириллические, в заголовок
     // они идут только в ASCII-виде (без транслитерации и экранирования).
     Reply::text(200, config)
@@ -511,6 +510,7 @@ fn rail_counts(shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> html::Rail
         rail.xray_reachable = status.xray_reachable;
         rail.xray_uptime_secs = status.xray_uptime_secs;
         rail.snapshot_age_secs = status.snapshot_age_secs;
+        rail.sys = status.sys.clone();
         rail.stale_after_secs = status.panel.stale_after_secs;
         rail.conns = snapshot.rows.len();
         rail.online = if status.online.is_empty() {
@@ -586,6 +586,7 @@ fn users_reply(
                         text: format!("состояние не читается: {error}"),
                     }),
                     pending: None,
+                    journal: Vec::new(),
                     apply_enabled,
                     awg_ready: false,
                 },
@@ -598,6 +599,7 @@ fn users_reply(
         html::UsersPanel {
             notice,
             pending: shared.pending_ops(apply_enabled),
+            journal: shared.pending_journal(),
             apply_enabled,
             awg_ready: state.entrance.awg.is_some(),
         },
@@ -712,6 +714,8 @@ fn user_mutation(
     // не требуется (email клиента строится по id).
     if affects_config {
         shared.note_user_op();
+        // человекочитаемый итог операции — в список неприменённого (m11)
+        shared.note_pending(&text);
     }
     shared.mark_dirty();
     if from_modal {
@@ -904,9 +908,19 @@ fn sheet_data(
     Option<String>,
 ) {
     let link = crate::users::reality_link(state, user).ok();
-    // Параметры AWG-входа — по возможности: битый ключ входа не лишает ссылки.
-    let awg =
-        crate::awg::entrance_client_params(state, &user.name, crate::users::DEFAULT_AWG_DNS).ok();
+    // Импортируемый конфиг AWG: только если сервер выпускал пару (m11).
+    // Просмотр ничего не меняет: conf собирается из сохранённых ключей.
+    let awg = user.awg_client_private_key.as_deref().and_then(|private| {
+        crate::awg::entrance_client_config(
+            state,
+            &user.name,
+            private,
+            crate::users::DEFAULT_AWG_DNS,
+            crate::awg::DEFAULT_TUNNEL_ALLOWED_IPS,
+            crate::awg::DEFAULT_TUNNEL_KEEPALIVE_SECS,
+        )
+        .ok()
+    });
     let sub_url = user.sub_token.as_deref().map(|token| match &ctx.sub_base {
         Some(base) => format!("{}/{}", base.trim_end_matches('/'), token),
         None => format!("/sub/{token}"),
@@ -938,6 +952,7 @@ fn sheet_reply(
             note.clone().map(|text| html::Notice { ok, text })
         },
         pending: shared.pending_ops(ctx.apply.is_some()),
+        journal: shared.pending_journal(),
         apply_enabled: ctx.apply.is_some(),
         awg_ready: state.entrance.awg.is_some(),
     };
@@ -948,6 +963,7 @@ fn sheet_reply(
             user,
             link: link.as_deref(),
             awg: awg.as_deref(),
+            awg_ready: state.entrance.awg.is_some(),
             sub_url: sub_url.as_deref(),
             sub_text: sub_text.as_deref(),
             note: note.as_deref(),
@@ -966,6 +982,27 @@ struct ActionOutcome {
     ok: bool,
     /// показать текст подписки (сразу после выпуска/ротации токена)
     sub_text: bool,
+}
+
+/// `POST /action/user-awg-issue`: выпустить (или ротировать) серверную пару
+/// AWG для учётки — после этого в диалоге доступен импортируемый конфиг и
+/// скачивание файлом. Ротация делает прежний конфиг нерабочим, поэтому
+/// действие подтверждается в диалоге и помечается как неприменённое.
+fn user_awg_issue(body: &str, shared: &Shared, state_path: &Path, ctx: &UsersCtx) -> Reply {
+    user_mutation(body, shared, state_path, ctx, None, true, |state, form| {
+        let needle = form.user()?;
+        let name = state
+            .find_user(&needle)
+            .map(|user| user.name.clone())
+            .map_err(|_| format!("пользователь `{needle}` не найден"))?;
+        let (private, public) = crate::awg::generate_awg_keypair().map_err(|e| e.to_string())?;
+        state
+            .set_user_awg_identity(&name, &public, Some(&private), None)
+            .map_err(|e| e.to_string())?;
+        Ok(format!(
+            "конфиг AWG выпущен: `{name}` — новая пара ключей, прежний конфиг нерабочий"
+        ))
+    })
 }
 
 /// Ответ на действие над учёткой: модалка (если запрос пришёл из неё) или
@@ -988,6 +1025,7 @@ fn user_action_reply(
         html::UsersPanel {
             notice: note.map(|text| html::Notice { ok, text }),
             pending: shared.pending_ops(apply_enabled),
+            journal: shared.pending_journal(),
             apply_enabled,
             awg_ready: state.entrance.awg.is_some(),
         },
@@ -1543,6 +1581,7 @@ mod tests {
     use crate::awg_apply::{CommandOutput, CommandRunner};
     use crate::cli::{RestarterProvider, ValidatorProvider};
     use crate::fallback::write_snapshot;
+    use crate::panel::html::sys_pills;
     use crate::panel::status::tests::{snapshot, state, FakeApi};
     use crate::panel::status::{collect, XrayCliApi};
     use std::sync::atomic::AtomicUsize;
@@ -1656,6 +1695,7 @@ mod tests {
         st.users = vec![
             crate::state::User {
                 sub_token: Some(token.clone()),
+                awg_client_private_key: None,
                 ..crate::state::User::new(
                     1,
                     "alice",
@@ -1667,6 +1707,7 @@ mod tests {
             crate::state::User {
                 enabled: false,
                 sub_token: Some(crate::users::new_sub_token().unwrap()),
+                awg_client_private_key: None,
                 ..crate::state::User::new(
                     2,
                     "bob",
@@ -2216,7 +2257,8 @@ mod tests {
             .body
             .contains("vless://11111111-1111-1111-1111-111111111111"));
         assert!(reply.body.contains("flow=xtls-rprx-vision"));
-        assert!(reply.body.contains("PublicKey"));
+        // серверная пара ещё не выпущена: вместо конфига — предложение выпуска
+        assert!(reply.body.contains("Выпустить конфиг AWG"));
         assert!(reply.body.contains("ещё не выпускалась"));
         // ни приватных ключей, ни секрета входа
         let state = crate::cli::load_state(&temp.path).unwrap();
@@ -3278,51 +3320,75 @@ mod tests {
         std::fs::remove_file(&st.panel.fallback_status_path).ok();
     }
 
-    /// Выдача конфига AWG файлом: ротация identity в state, приватник только
-    /// в ответе, заголовки вложения и no-store; неверный nonce — отказ без
-    /// изменений; неизвестный пользователь — 404.
+    /// Конфиг AWG (m11): без выпущенной пары GET /awg-conf — 409; действие
+    /// «Выпустить конфиг AWG» ротирует пару, пишет приватник в state, журнал и
+    /// баннер с пунктом; после этого GET отдаёт файл без изменения состояния;
+    /// применение очищает журнал. Неверный nonce — 403, чужой user — 404.
     #[test]
-    fn awg_conf_download_rotates_identity_and_sets_headers() {
+    fn awg_conf_issue_then_stable_download_and_journal() {
         let (temp, dir) = users_state("conf");
         let shared = shared();
         let (ctx, _) = users_ctx(&dir, true);
         let lock = users_applier(&temp.path);
-        let before = crate::cli::load_state(&temp.path).unwrap();
-        let old_key = before.users[0].awg_public_key.clone();
+        let route = |method: &str, target: &str, body: &str| {
+            route_ctx(method, target, body, &shared, &lock, &temp.path, &ctx)
+        };
 
-        let reply = route_ctx(
+        // приватника в состоянии нет — файл не отдаётся, состояние цело
+        let reply = route(
             "GET",
             &format!("/awg-conf?user=1&nonce={}", shared.nonce()),
             "",
-            &shared,
-            &lock,
-            &temp.path,
-            &ctx,
+        );
+        assert_eq!(reply.status, 409);
+        let before = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(before.users[0].awg_client_private_key, None);
+
+        // модалка до выпуска: вместо конфига — объяснение и кнопка выпуска
+        let reply = route("GET", "/frag/user-edit?user=1", "");
+        assert!(reply.body.contains("Выпустить конфиг AWG"));
+        assert!(!reply.body.contains("awg-conf?user=1"));
+
+        // выпуск: новая пара, приватник в state, пункт журнала, «не применено»
+        let reply = route(
+            "POST",
+            "/action/user-awg-issue",
+            &format!("nonce={}&user=1&from=modal", shared.nonce()),
         );
         assert_eq!(reply.status, 200);
-        assert!(reply.body.contains("[Interface]"), "{}", &reply.body);
-        assert!(reply.body.contains("PrivateKey = "));
-        // новый публичный ключ клиента в состоянии соответствует ключу из файла
+        assert!(reply.body.contains("конфиг AWG выпущен"), "{}", &reply.body);
         let after = crate::cli::load_state(&temp.path).unwrap();
-        assert_ne!(after.users[0].awg_public_key, old_key);
-        let issued_private = reply
-            .body
-            .lines()
-            .find_map(|line| line.strip_prefix("PrivateKey = "))
-            .unwrap()
-            .trim();
+        let private = after.users[0]
+            .awg_client_private_key
+            .clone()
+            .expect("приватник сохранён");
         assert_eq!(
-            crate::awg::x25519_public(issued_private).unwrap(),
+            crate::awg::x25519_public(&private).unwrap(),
             after.users[0].awg_public_key
         );
-        // приватный ключ в состояние не попадает
-        let raw = std::fs::read_to_string(&temp.path).unwrap();
-        for line in reply.body.lines() {
-            if let Some(private) = line.strip_prefix("PrivateKey = ") {
-                assert!(!raw.contains(private.trim()));
-            }
-        }
-        // вложение с ASCII-именем и без кэша
+        assert_ne!(
+            after.users[0].awg_public_key,
+            before.users[0].awg_public_key
+        );
+        assert_eq!(shared.pending_ops(true), Some(1));
+        let journal = shared.pending_journal();
+        assert_eq!(journal.len(), 1);
+        assert!(journal[0].contains("конфиг AWG выпущен"));
+        // модалка теперь показывает импортируемый конфиг и ссылку на файл
+        let reply = route("GET", "/frag/user-edit?user=1", "");
+        assert!(reply.body.contains("[Interface]"), "{}", &reply.body);
+        assert!(reply.body.contains("PrivateKey = "));
+        assert!(reply.body.contains("Скачать конфиг AWG"));
+        assert!(reply.body.contains("awg-conf?user=1&amp;nonce="));
+
+        // скачивание — тот же конфиг и никаких изменений состояния
+        let reply = route(
+            "GET",
+            &format!("/awg-conf?user=1&nonce={}", shared.nonce()),
+            "",
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains(&format!("PrivateKey = {private}")));
         let joined = reply
             .headers
             .iter()
@@ -3335,42 +3401,83 @@ mod tests {
         );
         assert!(joined.contains("vpn-chain-awg-1.conf"), "{joined}");
         assert!(joined.contains("Cache-Control: no-store"), "{joined}");
-        // операция помечена как неприменённая
+        let still = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(still, after);
         assert_eq!(shared.pending_ops(true), Some(1));
 
-        // неверный nonce: отказ, ключ не меняется
-        let reply = route_ctx(
-            "GET",
-            "/awg-conf?user=1&nonce=wrong",
-            "",
-            &shared,
-            &lock,
-            &temp.path,
-            &ctx,
-        );
+        // неверный nonce и несуществующий пользователь — без side effects
+        let reply = route("GET", "/awg-conf?user=1&nonce=wrong", "");
         assert_eq!(reply.status, 403);
-        let unchanged = crate::cli::load_state(&temp.path).unwrap();
-        assert_eq!(
-            unchanged.users[0].awg_public_key,
-            after.users[0].awg_public_key
-        );
-
-        // неизвестный пользователь — 404 без изменений
-        let reply = route_ctx(
+        let reply = route(
             "GET",
             &format!("/awg-conf?user=999&nonce={}", shared.nonce()),
             "",
-            &shared,
-            &lock,
-            &temp.path,
-            &ctx,
         );
         assert_eq!(reply.status, 404);
-        let unchanged = crate::cli::load_state(&temp.path).unwrap();
-        assert_eq!(
-            unchanged.users[0].awg_public_key,
-            after.users[0].awg_public_key
+        assert_eq!(crate::cli::load_state(&temp.path).unwrap(), after);
+
+        // баннер списка показывается на вкладке
+        let reply = route("GET", "/frag/users", "");
+        assert!(reply.body.contains("pending-list"), "{}", &reply.body);
+        assert!(reply.body.contains("конфиг AWG выпущен"));
+
+        // успешное применение очищает журнал и счётчик
+        let reply = route(
+            "POST",
+            "/action/users-apply",
+            &format!("nonce={}", shared.nonce()),
         );
+        assert_eq!(reply.status, 200);
+        assert_eq!(shared.pending_ops(true), Some(0));
+        assert!(shared.pending_journal().is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ресурсы: разбор /proc-фикстур и чипы в сводке; без данных — пусто.
+    #[test]
+    fn sys_chips_render_from_proc_fixtures() {
+        let meminfo = "MemTotal:         376 kB placeholder\n\
+MemTotal:        374856 kB\nMemAvailable:     120000 kB\n\
+SwapTotal:       1048576 kB\nSwapFree:           500000 kB\n";
+        let (total, avail, swap_total_kb, swap_free_kb) =
+            crate::panel::status::parse_meminfo(meminfo).unwrap();
+        assert_eq!(
+            (total, avail, swap_total_kb, swap_free_kb),
+            (374856, 120000, 1048576, 500000)
+        );
+        assert_eq!(
+            crate::panel::status::parse_loadavg("0.85 0.70 0.65 1/120 4321").unwrap(),
+            [850, 700, 650]
+        );
+        assert_eq!(
+            crate::panel::status::count_cores("processor\t: 0\nprocessor\t: 1\nmodel\t: x\n"),
+            2
+        );
+        let sys = crate::panel::status::SysInfo {
+            mem_total_kb: total,
+            mem_avail_kb: avail,
+            swap_total_kb,
+            swap_free_kb,
+            load_milli: [850, 700, 650],
+            cores: 2,
+        };
+        let pills = sys_pills(Some(&sys));
+        assert!(pills.contains("RAM 249 МБ/366 МБ"), "{pills}");
+        assert!(pills.contains("CPU 0.42"), "{pills}");
+        // swap заполнен на ~52% — предупреждающий стиль у swap-чипа
+        assert!(pills.contains("swap 536 МБ/1.0 ГБ"), "{pills}");
+        assert!(pills.contains("pill warn"), "{pills}");
+        assert!(pills.contains("loadavg 0.85/0.7/0.65 · ядер 2"), "{pills}");
+        // мало памяти и тяжёлая нагрузка — предупреждаются и RAM, и CPU
+        let tight = crate::panel::status::SysInfo {
+            mem_avail_kb: 30_000,
+            load_milli: [2500, 100, 100],
+            ..sys.clone()
+        };
+        let pills = sys_pills(Some(&tight));
+        assert!(pills.matches("pill warn").count() >= 3, "{pills}");
+        // нет данных — нет чипов (не Linux / не разобралось)
+        assert_eq!(sys_pills(None), "");
+        assert!(crate::panel::status::parse_meminfo("Bogus: 1 kB").is_none());
     }
 }

@@ -6,7 +6,7 @@
 use crate::panel::accesslog::{
     format_clock, format_hms, human_age, human_bytes, human_duration, ConnRow,
 };
-use crate::panel::status::{ChannelRow, ExitRow, PanelStatus};
+use crate::panel::status::{ChannelRow, ExitRow, PanelStatus, SysInfo};
 use crate::state::ForceMode;
 
 /// htmx впечатан в бинарь: странице не нужен CDN (design D5).
@@ -446,6 +446,8 @@ pub struct RailCounts {
     pub pins: usize,
     pub users: usize,
     pub users_off: usize,
+    /// ресурсы сервера из снимка (None — /proc недоступен, чипы не показывать)
+    pub sys: Option<SysInfo>,
     /// сколько операций не применено к живому входу (None — применение не
     /// настроено)
     pub pending: Option<usize>,
@@ -527,7 +529,9 @@ pub fn rail_view(rail: &RailCounts) -> String {
         return out;
     }
     let lamps = if rail.snapshot_seen {
-        format!("<div class=\"lamps\">{xray}{snapshot}</div>")
+        let mut pills = format!("{xray}{snapshot}");
+        pills.push_str(&sys_pills(rail.sys.as_ref()));
+        format!("<div class=\"lamps\">{pills}</div>")
     } else {
         "<div class=\"lamps\"><span class=\"pill warn\">снимок источников не собран</span></div>"
             .to_string()
@@ -1032,6 +1036,9 @@ pub struct Notice {
 pub struct UsersPanel {
     /// Результат последнего действия (или причина отказа).
     pub notice: Option<Notice>,
+    /// Журнал неприменённых изменений (m11): человекочитаемые пункты,
+    /// newest впереди; пуст — показывать только число/общий признак.
+    pub journal: Vec<String>,
     /// Сколько операций над учётками не применено к живому входу. `None` —
     /// применение из панели не настроено (`panel serve` без `--config`).
     pub pending: Option<usize>,
@@ -1163,8 +1170,12 @@ pub struct UserSheet<'a> {
     pub user: &'a crate::state::User,
     /// Ссылка `vless://…` (None — вход настроен так, что ссылку не собрать).
     pub link: Option<&'a str>,
-    /// Параметры AmneziaWG-входа (None — ключи входа не сходятся).
+    /// Полный импортируемый конфиг AmneziaWG (None — серверная пара не
+    /// выпускалась или вход не настроен).
     pub awg: Option<&'a str>,
+    /// AWG-вход настроен (entrance.awg есть): без него выпуск конфига
+    /// невозможен, и вместо кнопки выпуска показывается объяснение.
+    pub awg_ready: bool,
     /// Публичный URL подписки (None — токен не выпускался).
     pub sub_url: Option<&'a str>,
     /// Текст подписки (только сразу после выпуска/ротации токена).
@@ -1227,20 +1238,33 @@ pub fn user_modal(sheet: &UserSheet) -> String {
     match sheet.awg {
         Some(awg) => {
             out.push_str(
-                r##"<span class="plabel">Конфиг AmneziaWG 3.1 — ключи генерирует клиент</span>"##,
+                r##"<span class="plabel">Конфиг AmneziaWG 3.1 — вставьте в приложение целиком 
+или скачайте файлом</span>"##,
             );
-            out.push_str(&textarea(awg, 9, "параметры AWG", &format!("u-{id}-awg")));
+            out.push_str(&textarea(awg, 12, "конфиг AWG", &format!("u-{id}-awg")));
             out.push_str(&format!(
                 r##"<div class="copywrap">
 <a class="btn primary" href="awg-conf?user={id}&amp;nonce={{nonce}}">Скачать конфиг AWG (.conf)</a></div>
-<span class="muted small">Готовый файл для импорта в приложение AmneziaWG: сервер выпускает 
-новую пару ключей (ротация identity), прежний скачанный файл после этого нерабочий — 
-Reality UUID и подписка не меняются. Приватный ключ уходит только в файл; пир появится 
-в живом входе после «Применить к входу».</span>"##,
+<span class="muted small">Тот же текст, что в поле: приватный ключ хранится в состоянии 
+входа (0600), наружу уходит только сюда и в файл. Меняется только при выпуске новой пары 
+или CLI <code>awg client</code>.</span>"##,
             ));
         }
+        None if sheet.awg_ready => out.push_str(&format!(
+            r##"<p class="muted small">Готового конфига нет: ключи этой учётки генерировались 
+на стороне клиента (или учётка заведена до m11). Выпуск создаст новую пару на сервере — 
+прежний ручной/старый конфиг AmneziaWG перестанет работать (Reality UUID и подписка не 
+меняются), пир попадёт в живой вход после «Применить к входу».</p>
+<form class="inline" method="post" action="action/user-awg-issue" 
+hx-post="action/user-awg-issue" hx-target="#sheet-body" hx-swap="innerHTML" 
+hx-confirm="Выпустить новую пару ключей AWG? Прежний конфиг учётки перестанет работать.">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<input type="hidden" name="user" value="{id}">
+<input type="hidden" name="from" value="modal">
+<button type="submit" class="btn primary">Выпустить конфиг AWG</button></form>"##,
+        )),
         None => out.push_str(
-            r##"<p class="muted small">Параметры AWG-входа не собраны: entrance.awg не задан или 
+            r##"<p class="muted small">Параметры AWG-входа не заданы: entrance.awg не задан или 
 ключи не сходятся.</p>"##,
         ),
     }
@@ -1389,6 +1413,7 @@ maxlength="64" autocomplete="off" spellcheck="false" aria-label="публичн�
 fn users_pending(panel: &UsersPanel) -> String {
     match panel.pending {
         Some(count) if count > 0 => {
+            let list = pending_journal_list(panel);
             let mut out = String::new();
             if panel.apply_enabled {
                 out.push_str(&format!(
@@ -1399,7 +1424,12 @@ hx-confirm="Применить конфиг? Активные сессии бу�
 <button type="submit" class="btn commit">Применить к входу</button>
 <span class="muted small">⚠ не применено к живому входу: {} · рендер → 
 <code>xray run -test</code> → замена файла → рестарт юнита → <code>awg apply</code>. 
-Активные сессии сбросятся (~2 с).</span></form>"##,
+Активные сессии сбросятся (~2 с).</span></form>{list}"##,
+                    pending_words(count)
+                ));
+            } else {
+                out.push_str(&format!(
+                    r##"<p class="notice warn">⚠ не применено к живому входу: {}</p>{list}"##,
                     pending_words(count)
                 ));
             }
@@ -1407,14 +1437,97 @@ hx-confirm="Применить конфиг? Активные сессии бу�
         }
         Some(_) => r##"<p class="muted small">Конфиг соответствует состоянию.</p>"##.to_string(),
         None => {
-            r##"<p class="muted small">Применение из панели не настроено (<code>panel serve</code> 
-без <code>--config</code>): меняется только состояние, конфиг применяй CLI.</p>"##
-                .to_string()
+            let list = pending_journal_list(panel);
+            format!(
+                r##"<p class="muted small">Применение из панели не настроено (<code>panel serve</code> 
+без <code>--config</code>): меняется только состояние, конфиг применяй CLI.</p>{list}"##
+            )
         }
     }
 }
 
+/// Список неприменённых операций под баннером (m11). Пустой журнал — пусто:
+/// например после рестарта панели при divergent конфиге остаётся только
+/// общий признак.
+fn pending_journal_list(panel: &UsersPanel) -> String {
+    if panel.journal.is_empty() {
+        return String::new();
+    }
+    let items = panel
+        .journal
+        .iter()
+        .map(|entry| format!("<li>{}</li>", escape(entry)))
+        .collect::<Vec<_>>()
+        .join("");
+    format!("<ul class=\"pending-list\">{items}</ul>")
+}
+
 /// «2 изменения», «5 изменений» — чтобы не писать «2 изменения изменения».
+/// Килобайты — человекочитаемо (МБ/ГБ в двоичной системе).
+fn human_kb(kb: u64) -> String {
+    const MB: u64 = 1024;
+    const GB: u64 = 1024 * 1024;
+    if kb >= GB {
+        let whole = kb / GB;
+        let frac = (kb % GB) * 10 / GB;
+        format!("{whole}.{frac} ГБ")
+    } else if kb >= MB {
+        format!("{} МБ", (kb + MB / 2) / MB)
+    } else {
+        format!("{kb} КБ")
+    }
+}
+
+/// Чипы ресурсов сервера (m11): RAM, swap (если есть) и нагрузка CPU —
+/// loadavg за минуту на ядро, полные значения в title. Нет данных — пусто.
+pub(crate) fn sys_pills(sys: Option<&SysInfo>) -> String {
+    let Some(sys) = sys else {
+        return String::new();
+    };
+    let mem_class = if sys.mem_critical() {
+        "pill warn"
+    } else {
+        "pill"
+    };
+    let mut out = format!(
+        "<span class=\"{mem_class}\" title=\"использовано {} из {}, свободно {}\">RAM {}/{}</span>",
+        human_kb(sys.mem_used_kb()),
+        human_kb(sys.mem_total_kb),
+        human_kb(sys.mem_avail_kb),
+        human_kb(sys.mem_used_kb()),
+        human_kb(sys.mem_total_kb),
+    );
+    if sys.swap_total_kb > 0 {
+        let class = if sys.swap_critical() {
+            "pill warn"
+        } else {
+            "pill"
+        };
+        out.push_str(&format!(
+            "<span class=\"{class}\" title=\"swap: использовано {} из {}\">swap {}/{}</span>",
+            human_kb(sys.swap_used_kb()),
+            human_kb(sys.swap_total_kb),
+            human_kb(sys.swap_used_kb()),
+            human_kb(sys.swap_total_kb),
+        ));
+    }
+    let load = sys.load_per_core();
+    let class = if sys.load_critical() {
+        "pill warn"
+    } else {
+        "pill"
+    };
+    out.push_str(&format!(
+        "<span class=\"{class}\" title=\"loadavg {}/{}/{} · ядер {}\">CPU {:.2}</span>",
+        sys.load_milli[0] as f64 / 1000.0,
+        sys.load_milli[1] as f64 / 1000.0,
+        sys.load_milli[2] as f64 / 1000.0,
+        sys.cores,
+        load,
+    ));
+    out
+}
+
 fn pending_words(count: usize) -> String {
     let word = match count % 100 {
         11..=14 => "изменений",
@@ -2038,6 +2151,14 @@ mod tests {
     #[test]
     fn rail_shows_counts_and_pending_cta() {
         let base = RailCounts {
+            sys: Some(crate::panel::status::SysInfo {
+                mem_total_kb: 366_000,
+                mem_avail_kb: 120_000,
+                swap_total_kb: 1_048_576,
+                swap_free_kb: 524_288,
+                load_milli: [850, 700, 650],
+                cores: 2,
+            }),
             exits_total: 2,
             exits_alive: 1,
             paths_total: 4,
@@ -2138,11 +2259,13 @@ mod tests {
             awg_public_key: "key=".to_string(),
             awg_address: "10.9.0.9".parse().unwrap(),
             sub_token: Some("t".repeat(32)),
+            awg_client_private_key: None,
         };
         let html = user_modal(&UserSheet {
             user: &user,
             link: Some("vless://aaaa@example.com:443"),
-            awg: Some("[Interface]"),
+            awg: Some("[Interface]\nPrivateKey = xxx\n[Peer]"),
+            awg_ready: true,
             sub_url: Some("https://example/sub/t"),
             sub_text: None,
             note: Some("токен выпущен впервые: abc123…"),
@@ -2183,8 +2306,9 @@ mod tests {
             html.contains("токен выпущен впервые"),
             "итог действия не показан"
         );
-        // приватных ключей нет
-        assert!(!html.contains("PrivateKey"));
+        // импортируемый конфиг показан целиком (приватник — осознанно, m11)
+        assert!(html.contains("PrivateKey = xxx"), "{html}");
+        assert!(html.contains("Скачать конфиг AWG"), "{html}");
         assert!(!html.contains("secretkey"));
     }
 
@@ -2213,12 +2337,14 @@ mod tests {
             awg_public_key: "k=".to_string(),
             awg_address: "10.9.0.2".parse().unwrap(),
             sub_token: None,
+            awg_client_private_key: None,
         }];
         let html = users_view(
             &users,
             UsersPanel {
                 notice: None,
                 pending: Some(0),
+                journal: Vec::new(),
                 apply_enabled: true,
                 awg_ready: true,
             },

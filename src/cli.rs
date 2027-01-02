@@ -1407,7 +1407,7 @@ fn cmd_awg_client(state_path: &Path, mut state: State, args: AwgClientArgs) -> R
             let public = crate::awg::normalize_key(raw)
                 .map_err(|e| anyhow::anyhow!("публичный ключ клиента: {e}"))?;
             state
-                .set_user_awg_identity(&args.user, &public, None)
+                .set_user_awg_identity(&args.user, &public, None, None)
                 .map_err(|e| anyhow::anyhow!("смена AWG-identity: {e}"))?;
             save_state(state_path, &state)?;
             print!(
@@ -1437,8 +1437,10 @@ fn cmd_awg_client(state_path: &Path, mut state: State, args: AwgClientArgs) -> R
             };
             let client_public = crate::awg::x25519_public(&client_private)
                 .map_err(|e| anyhow::anyhow!("вывод публичного ключа: {e}"))?;
+            // приватник сохраняется в state (0600): панель отдаёт тот же
+            // конфиг для копирования и скачивания (m11)
             state
-                .set_user_awg_identity(&args.user, &client_public, None)
+                .set_user_awg_identity(&args.user, &client_public, Some(&client_private), None)
                 .map_err(|e| anyhow::anyhow!("смена AWG-identity: {e}"))?;
             let config = crate::awg::entrance_client_config(
                 &state,
