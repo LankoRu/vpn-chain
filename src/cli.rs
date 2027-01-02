@@ -1604,6 +1604,7 @@ pub fn load_state(path: &Path) -> Result<State> {
 /// ФС) и `rename`, как в конвейере применения. Частично записанный `state.json`
 /// не остаётся даже при сбое. Каталог создаётся при необходимости.
 pub fn save_state(path: &Path, state: &State) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir)
@@ -1616,6 +1617,12 @@ pub fn save_state(path: &Path, state: &State) -> Result<()> {
         // Не оставляем после сбоя частично записанный временный файл.
         let _ = fs::remove_file(&temp);
         return Err(error).with_context(|| format!("запись состояния `{}`", temp.display()));
+    }
+    // m11: в состоянии лежат приватные ключи AWG-клиентов — файл всегда 0600
+    // (на TempState права наследуют umask, поэтому ставим явно до rename)
+    if let Err(error) = fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("chmod 600 `{}`", temp.display()));
     }
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
