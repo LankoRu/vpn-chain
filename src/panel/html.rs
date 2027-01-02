@@ -263,8 +263,11 @@ const PAGE_JS: &str = r##"(function () {
     });
   });
 
-  /* Модалка учётки: открывается, когда в #sheet-body что-то приехало, и
-     закрывается, когда тело опустело (например после удаления учётки). */
+  /* Модалка учётки: открывается, когда содержимое приехало именно в
+     #sheet-body (ответ на «Настроить»/действие внутри диалога), и
+     закрывается, когда тело опустело (например после удаления учётки).
+     Реакция на любой своп недопустима: опросы сводки/вкладок заново
+     открывали уже закрытый диалог (устаревшее тело в #sheet-body). */
   var sheet = $("#sheet"), sheetBody = $("#sheet-body");
   function syncSheet() {
     if (!sheet || !sheetBody) return;
@@ -328,12 +331,13 @@ const PAGE_JS: &str = r##"(function () {
   }
 
   /* после пересборки: локальное время, счётчики, фильтр, модалка, тост */
-  doc.body.addEventListener("htmx:afterSwap", function () {
+  doc.body.addEventListener("htmx:afterSwap", function (ev) {
     localizeConnTimes();
     syncCounts();
     applyFilter();
     restoreScroll();
-    syncSheet();
+    var tgt = ev && ev.detail && ev.detail.target;
+    if (tgt && tgt.id === "sheet-body") syncSheet();
     var note = $("#rail [data-toast]");
     if (note) {
       say(note.getAttribute("data-toast"));
@@ -1051,7 +1055,8 @@ pub fn users_view(users: &[crate::state::User], panel: UsersPanel) -> String {
     out.push_str(&users_block(users, &panel));
     out.push_str(
         r##"<p class="muted small">Готовый конфиг AmneziaWG с ключом, сгенерированным на сервере, 
-выдаёт только CLI (<code>vpn-chain awg client</code>) — это ротация identity. 
+отдаётся кнопкой «Скачать конфиг AWG» в диалоге учётки (или CLI <code>vpn-chain awg client</code>) 
+— это ротация identity. 
 Кнопка «Настроить» открывает диалог учётки: там параметры, доступ, имя, подписка 
 и удаление.</p>"##,
     );
@@ -1225,6 +1230,14 @@ pub fn user_modal(sheet: &UserSheet) -> String {
                 r##"<span class="plabel">Конфиг AmneziaWG 3.1 — ключи генерирует клиент</span>"##,
             );
             out.push_str(&textarea(awg, 9, "параметры AWG", &format!("u-{id}-awg")));
+            out.push_str(&format!(
+                r##"<div class="copywrap">
+<a class="btn primary" href="awg-conf?user={id}&amp;nonce={{nonce}}">Скачать конфиг AWG (.conf)</a></div>
+<span class="muted small">Готовый файл для импорта в приложение AmneziaWG: сервер выпускает 
+новую пару ключей (ротация identity), прежний скачанный файл после этого нерабочий — 
+Reality UUID и подписка не меняются. Приватный ключ уходит только в файл; пир появится 
+в живом входе после «Применить к входу».</span>"##,
+            ));
         }
         None => out.push_str(
             r##"<p class="muted small">Параметры AWG-входа не собраны: entrance.awg не задан или 
@@ -1365,8 +1378,8 @@ autocomplete="off" spellcheck="false" aria-label="имя пользовател�
 maxlength="64" autocomplete="off" spellcheck="false" aria-label="публичный ключ AWG">
 <button type="submit" class="btn primary"{disabled}>Создать учётку</button></form>
 <p class="muted small">Публичный ключ можно не указывать — тогда пара ключей генерируется на 
-сервере, а готовый конфиг выдаёт CLI <code>vpn-chain awg client &lt;имя&gt;</code>. 
-Учётка появится в списке и в сводке; к живому входу — кнопка «Применить к входу».</p>"##,
+сервере, а готовый конфиг скачивается в диалоге учётки (или CLI <code>vpn-chain awg client 
+&lt;имя&gt;</code>). Учётка появится в списке и в сводке; к живому входу — кнопка «Применить к входу».</p>"##,
     ));
     out
 }
@@ -2010,6 +2023,11 @@ mod tests {
         assert!(html.contains("role=\"status\""), "нет живого тоста");
         // необратимые действия подтверждает диалог страницы, а не confirm()
         assert!(PAGE_JS.contains("htmx:confirm"), "диалог не перехватывает");
+        // модалка реагирует только на своп своего тела: опросы её не открывают
+        assert!(
+            PAGE_JS.contains("tgt.id === \"sheet-body\"") && PAGE_JS.contains("if (tgt"),
+            "syncSheet не привязан к цели свопа"
+        );
         assert!(PANEL_CSS.contains("prefers-reduced-motion"));
         assert!(PANEL_CSS.contains(":focus-visible"));
         assert!(PANEL_CSS.contains("class=\"skip\"") || PANEL_CSS.contains(".skip"));
@@ -2134,6 +2152,12 @@ mod tests {
         assert!(html.contains("data-copy=\"#u-7-vless\""), "{html}");
         assert!(html.contains("data-copy=\"#u-7-sub\""));
         assert!(html.contains("id=\"u-7-awg\""));
+        // скачивание готового conf файлом — прямо из диалога
+        assert!(html.contains("Скачать конфиг AWG"), "{html}");
+        assert!(
+            html.contains("href=\"awg-conf?user=7&amp;nonce={nonce}\""),
+            "{html}"
+        );
         assert!(
             html.contains("data-copy=\"#u-7-uuuid\"") || html.contains("data-copy=\"#u-7-uuid\"")
         );

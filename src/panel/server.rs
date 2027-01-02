@@ -21,6 +21,9 @@ pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    /// Дополнительные заголовки (выдача файлов: Content-Disposition,
+    /// Cache-Control для секретов).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
@@ -29,6 +32,7 @@ impl Reply {
             status,
             content_type: "text/plain; charset=utf-8",
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -37,6 +41,7 @@ impl Reply {
             status,
             content_type: "text/html; charset=utf-8",
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -45,6 +50,7 @@ impl Reply {
             status: 200,
             content_type: "text/javascript; charset=utf-8",
             body: body.to_string(),
+            headers: Vec::new(),
         }
     }
 
@@ -53,7 +59,14 @@ impl Reply {
             status: 200,
             content_type: "text/css; charset=utf-8",
             body: body.to_string(),
+            headers: Vec::new(),
         }
+    }
+
+    /// Добавить заголовок ответа (builder).
+    fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
     }
 }
 
@@ -362,6 +375,7 @@ fn route_inner<A: XrayApi>(
         ("POST", "/action/user-sub") => user_sub(body, shared, state_path, ctx),
         ("POST", "/action/user-token-reset") => user_token_reset(body, shared, state_path, ctx),
         ("POST", "/action/users-apply") => users_apply(body, shared, state_path, ctx),
+        ("GET", "/awg-conf") => awg_conf_reply(query, state_path, shared),
         // Персональная подписка (M5): секрет — сам токен в пути, поэтому этот
         // роут отдаётся наружу без basic-auth (см. nginx-sub-location.conf.tpl).
         ("GET", p) | ("HEAD", p) if p.starts_with("/sub/") => {
@@ -398,6 +412,64 @@ fn subscription_reply(token: &str, state_path: &Path) -> Reply {
         Ok(text) => Reply::text(200, text),
         Err(error) => Reply::text(500, format!("подписка не собрана: {error}")),
     }
+}
+
+/// `GET /awg-conf?user=<имя|id>&nonce=<токен>`: выдача файла конфига
+/// AmneziaWG для учётки — семантика CLI `awg client`, но без ожидания
+/// ручного ввода параметров. Выдача ротирует AWG-identity: пара генерируется
+/// на сервере, публичный ключ идёт в state, приватный — только в файл
+/// (в состояние и логи он не попадает). Новый пир окажется в живом интерфейсе
+/// после «Применить к входу» — операция отмечает неприменённые изменения.
+fn awg_conf_reply(query: &str, state_path: &Path, shared: &Shared) -> Reply {
+    let form = parse_form(query).unwrap_or_default();
+    if !shared.check_nonce(form.get("nonce").map(String::as_str).unwrap_or("")) {
+        return Reply::text(403, "носитель страницы не совпал (состояние не изменено)");
+    }
+    let needle = match form.get("user").map(|value| value.trim().to_string()) {
+        Some(value) if !value.is_empty() => value,
+        _ => return Reply::text(400, "не указан пользователь"),
+    };
+    let mut state = match crate::cli::load_state(state_path) {
+        Ok(state) => state,
+        Err(error) => return Reply::text(500, format!("чтение состояния: {error}")),
+    };
+    let (name, id) = match state.find_user(&needle) {
+        Ok(user) => (user.name.clone(), user.id),
+        Err(_) => return Reply::text(404, "пользователь не найден"),
+    };
+    let (client_private, client_public) = match crate::awg::generate_awg_keypair() {
+        Ok(pair) => pair,
+        Err(error) => return Reply::text(500, format!("генерация пары ключей: {error}")),
+    };
+    if let Err(error) = state.set_user_awg_identity(&name, &client_public, None) {
+        return Reply::text(500, format!("смена AWG-identity: {error}"));
+    }
+    let config = match crate::awg::entrance_client_config(
+        &state,
+        &name,
+        &client_private,
+        crate::users::DEFAULT_AWG_DNS,
+        crate::awg::DEFAULT_TUNNEL_ALLOWED_IPS,
+        crate::awg::DEFAULT_TUNNEL_KEEPALIVE_SECS,
+    ) {
+        Ok(config) => config,
+        Err(error) => return Reply::text(500, format!("сборка конфига: {error}")),
+    };
+    if let Err(error) = crate::cli::save_state(state_path, &state) {
+        return Reply::text(500, format!("запись состояния: {error}"));
+    }
+    shared.note_user_op();
+    shared.mark_dirty();
+    // Имя файла — по id: имена пользователей кириллические, в заголовок
+    // они идут только в ASCII-виде (без транслитерации и экранирования).
+    Reply::text(200, config)
+        .with_header(
+            "Content-Disposition",
+            format!("attachment; filename=\"vpn-chain-awg-{id}.conf\""),
+        )
+        // файл содержит приватный ключ — не кэшировать (иначе no-store
+        // распространяется только на HTML)
+        .with_header("Cache-Control", "no-store")
 }
 
 /// Основа публичного URL подписки и возможность применить конфиг из панели.
@@ -1445,6 +1517,11 @@ pub fn run<A: XrayApi>(
         let mut response = Response::from_string(reply.body)
             .with_status_code(reply.status)
             .with_header(header);
+        for (name, value) in &reply.headers {
+            if let Ok(extra) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+                response = response.with_header(extra);
+            }
+        }
         // Динамические ответы (страница, фрагменты, действия) не кэшировать:
         // без Cache-Control браузер отдаёт старые фрагменты из своего кэша
         // (поймано после деплоя: вкладка показывала ответ старой версии).
@@ -3199,5 +3276,101 @@ mod tests {
         assert!(json.contains("\"balancer\":\"bal-se\""));
         assert!(json.contains("\"exits\""));
         std::fs::remove_file(&st.panel.fallback_status_path).ok();
+    }
+
+    /// Выдача конфига AWG файлом: ротация identity в state, приватник только
+    /// в ответе, заголовки вложения и no-store; неверный nonce — отказ без
+    /// изменений; неизвестный пользователь — 404.
+    #[test]
+    fn awg_conf_download_rotates_identity_and_sets_headers() {
+        let (temp, dir) = users_state("conf");
+        let shared = shared();
+        let (ctx, _) = users_ctx(&dir, true);
+        let lock = users_applier(&temp.path);
+        let before = crate::cli::load_state(&temp.path).unwrap();
+        let old_key = before.users[0].awg_public_key.clone();
+
+        let reply = route_ctx(
+            "GET",
+            &format!("/awg-conf?user=1&nonce={}", shared.nonce()),
+            "",
+            &shared,
+            &lock,
+            &temp.path,
+            &ctx,
+        );
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("[Interface]"), "{}", &reply.body);
+        assert!(reply.body.contains("PrivateKey = "));
+        // новый публичный ключ клиента в состоянии соответствует ключу из файла
+        let after = crate::cli::load_state(&temp.path).unwrap();
+        assert_ne!(after.users[0].awg_public_key, old_key);
+        let issued_private = reply
+            .body
+            .lines()
+            .find_map(|line| line.strip_prefix("PrivateKey = "))
+            .unwrap()
+            .trim();
+        assert_eq!(
+            crate::awg::x25519_public(issued_private).unwrap(),
+            after.users[0].awg_public_key
+        );
+        // приватный ключ в состояние не попадает
+        let raw = std::fs::read_to_string(&temp.path).unwrap();
+        for line in reply.body.lines() {
+            if let Some(private) = line.strip_prefix("PrivateKey = ") {
+                assert!(!raw.contains(private.trim()));
+            }
+        }
+        // вложение с ASCII-именем и без кэша
+        let joined = reply
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("Content-Disposition: attachment"),
+            "{joined}"
+        );
+        assert!(joined.contains("vpn-chain-awg-1.conf"), "{joined}");
+        assert!(joined.contains("Cache-Control: no-store"), "{joined}");
+        // операция помечена как неприменённая
+        assert_eq!(shared.pending_ops(true), Some(1));
+
+        // неверный nonce: отказ, ключ не меняется
+        let reply = route_ctx(
+            "GET",
+            "/awg-conf?user=1&nonce=wrong",
+            "",
+            &shared,
+            &lock,
+            &temp.path,
+            &ctx,
+        );
+        assert_eq!(reply.status, 403);
+        let unchanged = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(
+            unchanged.users[0].awg_public_key,
+            after.users[0].awg_public_key
+        );
+
+        // неизвестный пользователь — 404 без изменений
+        let reply = route_ctx(
+            "GET",
+            &format!("/awg-conf?user=999&nonce={}", shared.nonce()),
+            "",
+            &shared,
+            &lock,
+            &temp.path,
+            &ctx,
+        );
+        assert_eq!(reply.status, 404);
+        let unchanged = crate::cli::load_state(&temp.path).unwrap();
+        assert_eq!(
+            unchanged.users[0].awg_public_key,
+            after.users[0].awg_public_key
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
